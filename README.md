@@ -1,30 +1,32 @@
 # Secure-P2P
 
-Secure-P2P is a two-person chat app for a local network, written in Python with Tkinter. It sends text, files, images and voice clips, encrypted with 128-bit AES or 56-bit TripleDES. The window shows each message as plaintext on the left and as the hex ciphertext that crossed the network on the right, labeled with its sender, sequence number, key generation and IV.
+a two-person encrypted chat app written in Python with Tkinter. it sends text, files, images and voice clips over one TCP connection, encrypted with 128-bit AES or 56-bit TripleDES and authenticated with HMAC-SHA256. the window shows each message as plaintext on the left and as the ciphertext that crossed the network on the right.
 
-**Status:** Every feature below works. The tests cover the cipher, the wire protocol, WAV encoding and a real server and client on one machine. There is no CI yet.
+## features
 
-## What it does
+- a shared password turns into a fresh key every session (PBKDF2-SHA256, then HKDF-SHA256)
+- every frame is encrypted and tagged, so a changed, replayed or reflected frame closes the connection
+- an encrypted hello on connect, so a wrong password fails before any chat
+- a new key every 24 frames in each direction
+- the server announces itself on the local network, or the client types an IP and port
+- text, any file, image thumbnails and recorded voice clips with play and download buttons
+- a ciphertext log that shows each text message's and file header's sender, sequence number, key generation and IV
 
-- One person starts as the **Server User**. It listens on TCP port 5000, or the port typed in **Port**, and broadcasts its address and port on UDP port 5001 every second.
-- The other starts as the **Client User**. With **Server IP** left blank, it waits for that broadcast, then connects, so nobody on the same local network types an address. To reach a server on another network, type its IP and port instead. The server's router must forward that port.
-- Both sides type the same password before they connect. The server picks the key length, and the client follows it. If the passwords differ, both sides say so and nothing is sent. 128-bit uses AES. 56-bit uses two-key TripleDES.
-- Text messages send with Return. Shift+Return adds a new line. A text over about 128 KiB is refused, so split it or send it as a file.
-- **Browse...** stages any file. **Record Voice** records from the microphone until you press it again. **Send Staged** encrypts and sends either one.
-- Received images show a thumbnail. Voice clips get a **Play** button. Every file gets a **Download** button.
-- **Disconnect** tells the other side, and both logs say so.
+## security notes
 
-## Security
+- this is a learning project. it is not hardened for real secrets.
+- both people share the password out of band, such as in person.
+- anyone who records a session can try to guess the password offline. a long password makes that slow, and 600,000 PBKDF2 rounds slow each guess.
+- TripleDES is weaker than AES. pick 128-bit unless you want to compare the two.
+- the server's first frame (salt, session id, key length) is sent in the clear. changing it only makes the hello fail.
 
-This app demonstrates the ciphers. It doesn't protect real secrets. Both sides turn the shared password into a master key with PBKDF2-SHA256, 600,000 rounds, and a random salt the server sends when the client connects. HKDF-SHA256 then derives the session key from the master key, a random session ID and the key length, so each session gets a new key. Every frame carries an HMAC-SHA256 tag over its IV, its ciphertext, who sent it and its place in the stream, so a changed, replayed or reflected frame closes the connection. Before any chat, each side sends an encrypted hello that the other must open, which proves both typed the same password. Each direction moves to a new key every 24 frames, which keeps TripleDES far below the roughly 32 GB it can safely encrypt under one key.
+## requirements
 
-## Requirements
+- Python 3.10 or later, with Tkinter. the python.org installers include Tkinter. Homebrew's Python needs `brew install python-tk`. on Debian or Ubuntu, install `python3-tk`.
+- PortAudio, which the app loads at launch. the `sounddevice` wheels bundle it on macOS and Windows. on Linux, install `libportaudio2`.
+- two computers, or two windows on one computer.
 
-- Python 3.10 or later, with Tkinter. The python.org installers include Tkinter. Homebrew's Python needs `brew install python-tk`. On Debian or Ubuntu, install `python3-tk`.
-- PortAudio, which the app needs to start because it loads the audio module at launch. The `sounddevice` wheels bundle it on macOS and Windows. On Linux, install `libportaudio2`.
-- Two computers on the same local network, or two windows on one computer.
-
-## Install
+## setup
 
 ```
 python3 -m venv .venv
@@ -32,25 +34,52 @@ source .venv/bin/activate
 pip install -r requirements.txt
 ```
 
-On Windows, activate the environment with `.venv\Scripts\activate` instead.
+on Windows, activate the environment with `.venv\Scripts\activate` instead. there is no build step.
 
-## Build
-
-There is no build step. Python runs the source directly.
-
-## Run
+## run
 
 ```
 python -m secure_p2p
 ```
 
-1. In the first window, choose **Server User** and a key length, type a password, then press **Start Server / Connect**.
-2. In the second window, choose **Client User**, type the same password, then press **Start Server / Connect**. The client uses whatever key length the server chose. The client finds the server within a second or two.
-3. Type a message, or stage a file or voice clip and press **Send Staged**.
+## usage
 
-The server uses TCP port 5000 unless you type another, and discovery uses UDP port 5001. If a firewall asks, allow Python to accept incoming connections. The first recording asks for microphone permission.
+1. in the first window, choose **Server User** and a key length, type a password, then press **Start Server / Connect**.
+2. in the second window, choose **Client User** and type the same password. leave **Server IP** blank to find the server on the local network, or type the server's IP and port. then press **Start Server / Connect**.
+3. type a message and press Return. Shift+Return adds a new line.
+4. press **Browse...** to stage a file, or **Record Voice** to record until you press it again, then press **Send Staged**.
+5. press **Disconnect** to end the chat. the other side's log says so.
 
-## Test
+## protocol overview
+
+1. the client connects over TCP. every frame is a 4-byte length and then its payload. a frame over 128 KiB closes the connection.
+2. the server sends a random 16-byte salt, a random 16-byte session id and its key length, unencrypted. the client uses that key length.
+3. both sides run PBKDF2-SHA256 on the password and salt to get a master key. HKDF-SHA256 then derives an encryption key and a MAC key from the master key, session id, key length and key generation.
+4. the client sends an encrypted hello, and the server answers with one. either side closes the connection if it can't open the other's hello.
+5. every message is one type byte and its body, encrypted with CBC and a fresh IV, then tagged with HMAC-SHA256 over the IV, the ciphertext, the sender's role and the frame's sequence number. the role and sequence number aren't sent, because each side counts frames itself.
+6. the key generation is the sequence number divided by 24, so each direction moves to new keys every 24 frames without any message to agree on it.
+
+the byte layouts are in [architecture](docs/architecture/README.md).
+
+## project structure
+
+- `secure_p2p/cipher.py` derives the keys and encrypts, decrypts and tags each frame.
+- `secure_p2p/protocol.py` turns messages into bytes and back, and splits files into chunks.
+- `secure_p2p/peer.py` finds the other side, runs the handshake and holds the connection.
+- `secure_p2p/chat_window.py`, `chat_log.py` and `theme.py` draw the window.
+- `secure_p2p/audio.py` records and plays voice clips.
+- `tests/` has one test file per module.
+
+## troubleshooting
+
+- **"the other side typed a different password"** on the server, or **"the other side hung up, so the passwords probably don't match"** on the client. both people must type exactly the same password.
+- **the client keeps searching.** both computers must be on the same local network, and a firewall may be blocking UDP port 5001. type the server's IP instead.
+- **a "Server error" naming the address or port.** another program holds the port. type a different port on both sides.
+- **a firewall prompt.** allow Python to accept incoming connections on the server.
+- **"Audio Error".** allow microphone access, or check that a microphone is plugged in.
+- **"Message Too Long".** a text over about 128 KiB doesn't fit in one frame. split it or send it as a file.
+
+## test
 
 ```
 pip install -r requirements-dev.txt
@@ -59,9 +88,9 @@ ruff format --check .
 ruff check .
 ```
 
-The unit tests cover the cipher, tampered, replayed and reflected frames, rekeying while both sides send at once, a wrong password, an oversized frame, the wire format, file chunking, WAV encoding, image previews of corrupt files, restarting a session on the same ports, and a real server and client that find each other over UDP on this machine. The tests don't open the window or touch the microphone or speakers. No CI runs on pull requests yet.
+the tests cover the cipher, tampered, replayed and reflected frames, rekeying while both sides send at once, a wrong password, oversized frames, the wire format, file chunking, WAV encoding, image previews of corrupt files, restarting a session on the same ports, typed addresses, and a real server and client that find each other over UDP on this machine. they don't open the window or touch the microphone or speakers. no CI runs on pull requests yet.
 
-## Documentation
+## documentation
 
-- [Architecture](docs/architecture/README.md)
-- [Coding standards](docs/standards/README.md)
+- [architecture](docs/architecture/README.md)
+- [coding standards](docs/standards/README.md)

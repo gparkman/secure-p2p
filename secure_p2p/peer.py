@@ -370,7 +370,7 @@ def parse_announcement(datagram: bytes) -> tuple[str, int] | None:
         ipaddress.ip_address(ip)
     except ValueError:
         return None
-    if not port.isdigit() or not 0 < int(port) <= MAX_PORT:
+    if not port.isascii() or not port.isdigit() or not 0 < int(port) <= MAX_PORT:
         return None
     return ip, int(port)
 

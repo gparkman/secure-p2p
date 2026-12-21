@@ -21,17 +21,17 @@ from secure_p2p.protocol import (
 
 
 class WireLayoutTest(unittest.TestCase):
-    """The byte layouts the original P2P.py sends, written out by hand."""
+    """The byte layouts written out by hand."""
 
     def test_text(self):
         self.assertEqual(encode_message(Text("héllo")), b"\x00" + "héllo".encode())
 
     def test_file_header(self):
-        expected = b"\x01" + b"\x00\x07" + b"cat.png" + (1234).to_bytes(8, "big")
+        expected = b"\x01" + b"\x00" + b"\x00\x07" + b"cat.png" + (1234).to_bytes(8, "big")
         self.assertEqual(encode_message(TransferStart("cat.png", 1234, is_voice=False)), expected)
 
     def test_voice_header(self):
-        expected = b"\x04" + (99).to_bytes(8, "big")
+        expected = b"\x01" + b"\x01" + b"\x00\x11" + b"voice_message.wav" + (99).to_bytes(8, "big")
         self.assertEqual(encode_message(TransferStart("voice_message.wav", 99, is_voice=True)), expected)
 
     def test_chunk_and_disconnect(self):
@@ -57,7 +57,7 @@ class DecodeTest(unittest.TestCase):
                 self.assertEqual(decode_message(encode_message(message)), message)
 
     def test_rejects_unknown_and_empty_messages(self):
-        for plaintext in (b"", b"\x09junk"):
+        for plaintext in (b"", b"\x09junk", b"\x01", b"\x01\x00\x00"):
             with self.subTest(plaintext=plaintext), self.assertRaises(MalformedMessageError):
                 decode_message(plaintext)
 

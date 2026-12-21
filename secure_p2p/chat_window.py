@@ -265,7 +265,7 @@ class ChatWindow:
             messagebox.showerror("Missing Password", "Both people type the same password before connecting.")
             return
         port = self._port_entry.get().strip()
-        if not port.isdigit() or not 0 < int(port) <= MAX_PORT:
+        if not port.isascii() or not port.isdigit() or not 0 < int(port) <= MAX_PORT:
             messagebox.showerror("Invalid Port", f"The port is a whole number from 1 to {MAX_PORT}.")
             return
         if self._peer is not None:
