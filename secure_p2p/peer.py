@@ -1,5 +1,6 @@
 """One side of a session. `on_event` is called from background threads."""
 
+import ipaddress
 import os
 import socket
 import threading
@@ -42,6 +43,7 @@ SOCKET_POLL_SECONDS = 1.0
 DISCOVERY_DATAGRAM_BYTES = 1024
 ADDRESS_ENCODING = "utf-8"
 SEQUENCE_BYTES = 8
+MAX_PORT = 65535
 REKEY_EVERY_FRAMES = 24
 HELLO = b"secure-p2p hello"
 
@@ -117,6 +119,7 @@ class Peer:
         on_event: Callable[[PeerEvent], None],
         tcp_port: int = TCP_PORT,
         discovery_port: int = DISCOVERY_PORT,
+        server_ip: str | None = None,
     ):
         self._role = role
         self._key_length = key_length
@@ -127,6 +130,7 @@ class Peer:
         self._on_event = on_event
         self._tcp_port = tcp_port
         self._discovery_port = discovery_port
+        self._server_ip = server_ip
         self._stopped = threading.Event()
         self._connection: socket.socket | None = None
         # close() closes this under the lock, so a new session can bind the port as soon as close() returns.
@@ -266,21 +270,26 @@ class Peer:
             broadcaster.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
             while self._connection is None and not self._stopped.is_set():
                 try:
-                    broadcaster.sendto(local_ip.encode(ADDRESS_ENCODING), (BROADCAST_ADDRESS, self._discovery_port))
+                    announcement = f"{local_ip}:{self._tcp_port}".encode(ADDRESS_ENCODING)
+                    broadcaster.sendto(announcement, (BROADCAST_ADDRESS, self._discovery_port))
                 except OSError:
                     pass  # No broadcast-capable network yet. Keep trying until a client connects.
                 self._stopped.wait(DISCOVERY_INTERVAL_SECONDS)
 
     def _connect_to_server(self) -> socket.socket | None:
-        server_ip = self._discover_server()
-        if server_ip is None or self._stopped.is_set():
-            return None
-        self._on_event(StatusChanged(f"[+] Found server at {server_ip}! Connecting..."))
-        connection = socket.create_connection((server_ip, self._tcp_port))
+        if self._server_ip:
+            address = (self._server_ip, self._tcp_port)
+            self._on_event(StatusChanged(f"[*] Connecting to {address[0]}:{address[1]}..."))
+        else:
+            address = self._discover_server()
+            if address is None or self._stopped.is_set():
+                return None
+            self._on_event(StatusChanged(f"[+] Found server at {address[0]}:{address[1]}! Connecting..."))
+        connection = socket.create_connection(address)
         self._on_event(StatusChanged("[+] Successfully connected to server!"))
         return connection
 
-    def _discover_server(self) -> str | None:
+    def _discover_server(self) -> tuple[str, int] | None:
         self._on_event(StatusChanged("[*] Searching for server on local network..."))
         try:
             listener = self._hold_listener(self._bind_discovery_listener)
@@ -296,7 +305,9 @@ class Peer:
                     datagram, _ = listener.recvfrom(DISCOVERY_DATAGRAM_BYTES)
                 except TimeoutError:
                     continue
-                return datagram.decode(ADDRESS_ENCODING)
+                address = parse_announcement(datagram)
+                if address is not None:
+                    return address
         return None
 
     def _hold_listener(self, open_listener: Callable[[], socket.socket]) -> socket.socket | None:
@@ -350,6 +361,18 @@ class Peer:
             connection.sendall(frame_payload(payload))
         if is_shown_as_ciphertext(message):
             self._on_event(shown)
+
+
+def parse_announcement(datagram: bytes) -> tuple[str, int] | None:
+    """Any machine on the network can send to the discovery port, so anything but `ip:port` is ignored."""
+    ip, _, port = datagram.decode(ADDRESS_ENCODING, errors="replace").rpartition(":")
+    try:
+        ipaddress.ip_address(ip)
+    except ValueError:
+        return None
+    if not port.isdigit() or not 0 < int(port) <= MAX_PORT:
+        return None
+    return ip, int(port)
 
 
 def _associated_data(sender: Role, sequence: int) -> bytes:

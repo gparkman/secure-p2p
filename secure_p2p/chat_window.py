@@ -12,6 +12,7 @@ from secure_p2p.chat_log import CiphertextLog, PlaintextLog
 from secure_p2p.cipher import KeyLength
 from secure_p2p.peer import (
     OTHER_ROLE,
+    TCP_PORT,
     AttachmentReceived,
     CiphertextShown,
     Closed,
@@ -56,6 +57,10 @@ BROWSE_BUTTON_WIDTH = 8
 MEDIA_STATUS_HEIGHT = 115
 PASSWORD_ENTRY_WIDTH = 16
 PASSWORD_MASK = "•"
+IP_ENTRY_WIDTH = 16
+PORT_ENTRY_WIDTH = 6
+MAX_PORT = 65535
+DISCOVERY_HINT = "(leave blank to find the server on your network)"
 NO_MEDIA_STAGED = "No file or voice clip selected."
 FILE_TYPES = [
     ("All Files", "*.*"),
@@ -104,18 +109,38 @@ class ChatWindow:
             self._add_radio(controls, "128-bit", self._key_choice, KeyLength.AES_128.value),
         ]
         self._add_label(controls, "    Password:")
-        self._password_entry = tk.Entry(
-            controls, show=PASSWORD_MASK, width=PASSWORD_ENTRY_WIDTH, font=ENTRY_FONT, bg=BOX_BACKGROUND, fg=TEXT_COLOR
-        )
-        self._password_entry.pack(side=tk.LEFT, padx=GAP)
+        self._password_entry = self._add_entry(controls, PASSWORD_ENTRY_WIDTH, show=PASSWORD_MASK)
         make_button(
             controls, "Start Server / Connect", self._start_session, color=ACCENT_BLUE, font=BOLD_FONT, height=1
         ).pack(side=tk.LEFT, padx=WIDE_GAP)
         self._disconnect_button = make_button(controls, "Disconnect", self._disconnect, state=tk.DISABLED)
         self._disconnect_button.pack(side=tk.LEFT, padx=GAP)
 
-    def _add_label(self, parent: tk.Misc, text: str) -> None:
-        tk.Label(parent, text=text, bg=WINDOW_BACKGROUND, fg=TEXT_COLOR, font=FONT).pack(side=tk.LEFT, padx=GAP)
+        address_row = tk.Frame(self._root, bg=WINDOW_BACKGROUND)
+        address_row.pack(fill=tk.X, padx=EDGE_PADDING)
+        self._add_label(address_row, "Server IP:")
+        self._server_ip_entry = self._add_entry(address_row, IP_ENTRY_WIDTH)
+        self._add_label(address_row, DISCOVERY_HINT, MUTED_TEXT_COLOR)
+        self._add_label(address_row, "    Port:")
+        self._port_entry = self._add_entry(address_row, PORT_ENTRY_WIDTH)
+        self._port_entry.insert(0, str(TCP_PORT))
+        self._on_role_change()
+
+    def _add_label(self, parent: tk.Misc, text: str, color: str = TEXT_COLOR) -> None:
+        tk.Label(parent, text=text, bg=WINDOW_BACKGROUND, fg=color, font=FONT).pack(side=tk.LEFT, padx=GAP)
+
+    def _add_entry(self, parent: tk.Misc, width: int, **options) -> tk.Entry:
+        entry = tk.Entry(
+            parent,
+            width=width,
+            font=ENTRY_FONT,
+            bg=BOX_BACKGROUND,
+            fg=TEXT_COLOR,
+            disabledbackground=WINDOW_BACKGROUND,
+            **options,
+        )
+        entry.pack(side=tk.LEFT, padx=GAP)
+        return entry
 
     def _add_radio(
         self, parent: tk.Misc, text: str, variable: tk.Variable, value, command: Callable[[], None] | None = None
@@ -136,10 +161,11 @@ class ChatWindow:
         return radio
 
     def _on_role_change(self) -> None:
-        # The client follows whatever key length the server picks.
-        state = tk.NORMAL if self._role_choice.get() == Role.SERVER.value else tk.DISABLED
+        # The client follows whatever key length the server picks, and only the client needs the server's IP.
+        is_server = self._role_choice.get() == Role.SERVER.value
         for radio in self._key_radios:
-            radio.config(state=state)
+            radio.config(state=tk.NORMAL if is_server else tk.DISABLED)
+        self._server_ip_entry.config(state=tk.DISABLED if is_server else tk.NORMAL)
 
     def _build_left_column(self, parent: tk.Misc) -> None:
         column = tk.Frame(parent, bg=WINDOW_BACKGROUND)
@@ -238,6 +264,10 @@ class ChatWindow:
         if not password:
             messagebox.showerror("Missing Password", "Both people type the same password before connecting.")
             return
+        port = self._port_entry.get().strip()
+        if not port.isdigit() or not 0 < int(port) <= MAX_PORT:
+            messagebox.showerror("Invalid Port", f"The port is a whole number from 1 to {MAX_PORT}.")
+            return
         if self._peer is not None:
             self._peer.close()
         self._role = Role(self._role_choice.get())
@@ -246,6 +276,8 @@ class ChatWindow:
             KeyLength(self._key_choice.get()),
             password,
             lambda event: self._call_on_ui(self._handle_peer_event, peer, event),
+            tcp_port=int(port),
+            server_ip=self._server_ip_entry.get().strip() or None if self._role is Role.CLIENT else None,
         )
         self._peer = peer
         self._disconnect_button.config(state=tk.DISABLED)

@@ -19,6 +19,7 @@ from secure_p2p.peer import (
     TextReceived,
     _associated_data,
     find_local_ip,
+    parse_announcement,
 )
 from secure_p2p.protocol import (
     CHUNK_SIZE,
@@ -269,6 +270,45 @@ class ForgedFrameTest(unittest.TestCase):
         client.sendall(frame_payload(cipher.encrypt(encode_message(Text("echo")), _associated_data(Role.SERVER, 1), 0)))
         seen = self.drain_until_closed(events)
         self.assertNotIn(TextReceived("echo"), seen)
+
+
+class AddressTest(unittest.TestCase):
+    def connect(self, server_port, client_port, server_discovery, client_discovery, server_ip=None):
+        server_events, client_events = queue.Queue(), queue.Queue()
+        server = Peer(Role.SERVER, KeyLength.AES_128, PASSWORD, server_events.put, server_port, server_discovery)
+        client = Peer(
+            Role.CLIENT, KeyLength.AES_128, PASSWORD, client_events.put, client_port, client_discovery, server_ip
+        )
+        for peer in (server, client):
+            peer.start()
+            self.addCleanup(peer.close)
+        while not isinstance(client_events.get(timeout=EVENT_TIMEOUT_SECONDS), Connected):
+            pass
+        self.assertTrue(client.is_connected)
+
+    def test_a_typed_ip_connects_without_discovery(self):
+        tcp_port = find_free_port(socket.SOCK_STREAM)
+        server_discovery, client_discovery = find_free_port(socket.SOCK_DGRAM), find_free_port(socket.SOCK_DGRAM)
+        self.connect(tcp_port, tcp_port, server_discovery, client_discovery, server_ip=find_local_ip())
+
+    def test_discovery_finds_a_server_on_another_port(self):
+        server_port, unused_port = find_free_port(socket.SOCK_STREAM), find_free_port(socket.SOCK_STREAM)
+        discovery_port = find_free_port(socket.SOCK_DGRAM)
+        self.connect(server_port, unused_port, discovery_port, discovery_port)
+
+    def test_parses_only_ip_and_port_announcements(self):
+        self.assertEqual(parse_announcement(b"192.168.1.20:5000"), ("192.168.1.20", 5000))
+        for junk in (
+            b"192.168.1.20",
+            b":5000",
+            b"host:5000",
+            b"10.0.0.1:port",
+            b"10.0.0.1:0",
+            b"10.0.0.1:70000",
+            b"\xff\xfe:12",
+        ):
+            with self.subTest(junk=junk):
+                self.assertIsNone(parse_announcement(junk))
 
 
 if __name__ == "__main__":

@@ -39,7 +39,7 @@ docs/         # architecture and coding standards
 
 - **Tk thread.** Runs every widget update. `ChatWindow._run_ui_calls` drains a queue every 50 ms. Other threads reach the window only through `ChatWindow._call_on_ui`.
 - **Peer thread.** One per session. It connects, then reads frames until the connection ends.
-- **Broadcast thread.** The server sends its address over UDP once a second until a client connects.
+- **Broadcast thread.** The server sends `ip:port` over UDP once a second until a client connects. The client ignores any datagram that isn't a valid IP and port, because any machine on the network can send to the discovery port. A client given a server IP skips discovery.
 - **Send threads.** **Send Staged** sends on a short-lived thread so a large file doesn't freeze the window. One lock keeps frames from interleaving, and another lets only one attachment send at a time.
 - **Audio.** `sounddevice` calls `VoiceRecorder` from its own thread. Playback runs on a short-lived thread.
 
@@ -84,7 +84,7 @@ The tests use `unittest`, one file per module. `tests/test_peer.py` starts a rea
 ## Words this project uses
 
 - attachment: a file or voice clip with its name and bytes.
-- discovery: the server's UDP broadcast of its address.
+- discovery: the server's UDP broadcast of its address and port.
 - frame: a 4-byte length followed by one encrypted message. A length over 128 KiB closes the connection.
 - key length: 56 for TripleDES or 128 for AES. The server picks it, and the client follows.
 - salt: 16 random bytes the server sends first, so the same password gives a new master key each session.
