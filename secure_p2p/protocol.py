@@ -1,0 +1,143 @@
+from collections.abc import Iterator
+from dataclasses import dataclass
+from enum import IntEnum
+
+CHUNK_SIZE = 64 * 1024
+VOICE_FILE_NAME = "voice_message.wav"
+FRAME_LENGTH_BYTES = 4
+NAME_LENGTH_BYTES = 2
+SIZE_BYTES = 8
+BYTE_ORDER = "big"
+TEXT_ENCODING = "utf-8"
+
+
+class MessageType(IntEnum):
+    TEXT = 0
+    FILE_HEADER = 1
+    CHUNK = 2
+    DISCONNECT = 3
+    VOICE_HEADER = 4
+
+
+@dataclass(frozen=True)
+class Attachment:
+    name: str
+    content: bytes
+    is_voice: bool = False
+
+    @classmethod
+    def voice(cls, wav_bytes: bytes) -> "Attachment":
+        return cls(VOICE_FILE_NAME, wav_bytes, is_voice=True)
+
+
+@dataclass(frozen=True)
+class Text:
+    body: str
+
+
+@dataclass(frozen=True)
+class TransferStart:
+    name: str
+    size: int
+    is_voice: bool
+
+
+@dataclass(frozen=True)
+class Chunk:
+    content: bytes
+
+
+@dataclass(frozen=True)
+class Disconnect:
+    pass
+
+
+Message = Text | TransferStart | Chunk | Disconnect
+
+
+class MalformedMessageError(ValueError):
+    pass
+
+
+def is_shown_as_ciphertext(message: Message) -> bool:
+    """Chunks would flood the ciphertext log, and a disconnect has nothing to show."""
+    return isinstance(message, (Text, TransferStart))
+
+
+def encode_message(message: Message) -> bytes:
+    match message:
+        case Text(body):
+            return bytes([MessageType.TEXT]) + body.encode(TEXT_ENCODING)
+        case TransferStart(size=size, is_voice=True):
+            return bytes([MessageType.VOICE_HEADER]) + size.to_bytes(SIZE_BYTES, BYTE_ORDER)
+        case TransferStart(name, size, is_voice=False):
+            name_bytes = name.encode(TEXT_ENCODING)
+            return (
+                bytes([MessageType.FILE_HEADER])
+                + len(name_bytes).to_bytes(NAME_LENGTH_BYTES, BYTE_ORDER)
+                + name_bytes
+                + size.to_bytes(SIZE_BYTES, BYTE_ORDER)
+            )
+        case Chunk(content):
+            return bytes([MessageType.CHUNK]) + content
+        case Disconnect():
+            return bytes([MessageType.DISCONNECT])
+
+
+def decode_message(plaintext: bytes) -> Message:
+    if not plaintext:
+        raise MalformedMessageError("empty message")
+    body = plaintext[1:]
+    try:
+        message_type = MessageType(plaintext[0])
+    except ValueError as error:
+        raise MalformedMessageError(f"unknown message type {plaintext[0]}") from error
+    match message_type:
+        case MessageType.TEXT:
+            return Text(body.decode(TEXT_ENCODING))
+        case MessageType.FILE_HEADER:
+            name_end = NAME_LENGTH_BYTES + int.from_bytes(body[:NAME_LENGTH_BYTES], BYTE_ORDER)
+            name = body[NAME_LENGTH_BYTES:name_end].decode(TEXT_ENCODING)
+            size = int.from_bytes(body[name_end : name_end + SIZE_BYTES], BYTE_ORDER)
+            return TransferStart(name, size, is_voice=False)
+        case MessageType.VOICE_HEADER:
+            return TransferStart(VOICE_FILE_NAME, int.from_bytes(body[:SIZE_BYTES], BYTE_ORDER), is_voice=True)
+        case MessageType.CHUNK:
+            return Chunk(body)
+        case MessageType.DISCONNECT:
+            return Disconnect()
+
+
+def split_attachment(attachment: Attachment) -> Iterator[Message]:
+    yield TransferStart(attachment.name, len(attachment.content), attachment.is_voice)
+    for offset in range(0, len(attachment.content), CHUNK_SIZE):
+        yield Chunk(attachment.content[offset : offset + CHUNK_SIZE])
+
+
+class AttachmentAssembler:
+    def __init__(self):
+        self._transfer: TransferStart | None = None
+        self._received = bytearray()
+
+    def start(self, header: TransferStart) -> Attachment | None:
+        self._transfer = header
+        self._received = bytearray()
+        return self._finish_if_complete()
+
+    def add_chunk(self, chunk: Chunk) -> Attachment | None:
+        if self._transfer is None:
+            return None
+        self._received.extend(chunk.content)
+        return self._finish_if_complete()
+
+    def _finish_if_complete(self) -> Attachment | None:
+        if len(self._received) < self._transfer.size:
+            return None
+        attachment = Attachment(self._transfer.name, bytes(self._received), self._transfer.is_voice)
+        self._transfer = None
+        self._received = bytearray()
+        return attachment
+
+
+def frame_payload(payload: bytes) -> bytes:
+    return len(payload).to_bytes(FRAME_LENGTH_BYTES, BYTE_ORDER) + payload
