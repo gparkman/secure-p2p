@@ -1,49 +1,63 @@
 import unittest
 
-from secure_p2p.cipher import KeyLength, SessionCipher
+from secure_p2p.cipher import TAG_BYTES, KeyLength, SessionCipher
+from secure_p2p.protocol import SALT_BYTES, SESSION_ID_BYTES
 
-ORIGINAL_APP_PLAINTEXT = b"\x00Hello from the original P2P app"
-
-# Encrypted by an earlier version of crypto.py, so a change that breaks talking to it fails here.
-ORIGINAL_APP_PAYLOADS = {
-    KeyLength.TRIPLE_DES_56: (
-        "e4d79a4ba32c60f4ad66f1583e6e8b21baf6c5702e65f752bf2ef052ea5268969cd12d0ffdee360f1d96d99706a9ad5a"
-    ),
-    KeyLength.AES_128: (
-        "396723e745e089726baffa14b9c938704737efdcf11494bc49ba0781f9675d5f"
-        "cf5704f853e4b1bcd1c3e5f1dd775c972d9587dfe6c82fa1129a776e8e77df67"
-    ),
-}
-
+PASSWORD = "correct horse"
+SALT = bytes(range(SALT_BYTES))
+SESSION_ID = bytes(range(SESSION_ID_BYTES))
+SECRET = b"secret message"
+CONTEXT = b"client 0"
 IV_BYTES = {KeyLength.TRIPLE_DES_56: 8, KeyLength.AES_128: 16}
+
+
+def make_cipher(key_length, salt=SALT, session_id=SESSION_ID):
+    return SessionCipher(key_length, PASSWORD, salt, session_id)
 
 
 class SessionCipherTest(unittest.TestCase):
     def test_round_trips_text_and_binary(self):
         for key_length in KeyLength:
-            cipher = SessionCipher(key_length)
+            cipher = make_cipher(key_length)
             for plaintext in (b"", b"hi", bytes(range(256)) * 300):
                 with self.subTest(key_length=key_length, size=len(plaintext)):
-                    self.assertEqual(cipher.decrypt(cipher.encrypt(plaintext)), plaintext)
+                    self.assertEqual(cipher.decrypt(cipher.encrypt(plaintext, CONTEXT), CONTEXT), plaintext)
 
-    def test_decrypts_payloads_from_the_original_app(self):
-        for key_length, payload_hex in ORIGINAL_APP_PAYLOADS.items():
-            with self.subTest(key_length=key_length):
-                decrypted = SessionCipher(key_length).decrypt(bytes.fromhex(payload_hex))
-                self.assertEqual(decrypted, ORIGINAL_APP_PLAINTEXT)
+    def test_another_salt_session_or_key_length_cannot_read_the_payload(self):
+        payload = make_cipher(KeyLength.AES_128).encrypt(SECRET, CONTEXT)
+        others = {
+            "salt": make_cipher(KeyLength.AES_128, salt=bytes(SALT_BYTES)),
+            "session": make_cipher(KeyLength.AES_128, session_id=bytes(SESSION_ID_BYTES)),
+            "key length": make_cipher(KeyLength.TRIPLE_DES_56),
+        }
+        for difference, other in others.items():
+            with self.subTest(difference), self.assertRaises(ValueError):
+                other.decrypt(payload, CONTEXT)
+
+    def test_rejects_any_changed_byte(self):
+        for key_length in KeyLength:
+            cipher = make_cipher(key_length)
+            payload = cipher.encrypt(SECRET, CONTEXT)
+            for index in (0, IV_BYTES[key_length], len(payload) - TAG_BYTES, len(payload) - 1):
+                tampered = bytearray(payload)
+                tampered[index] ^= 1
+                with self.subTest(key_length=key_length, index=index), self.assertRaises(ValueError):
+                    cipher.decrypt(bytes(tampered), CONTEXT)
+
+    def test_rejects_a_payload_made_for_another_context(self):
+        cipher = make_cipher(KeyLength.AES_128)
+        payload = cipher.encrypt(SECRET, CONTEXT)
+        for context in (b"client 1", b"server 0", b""):
+            with self.subTest(context=context), self.assertRaises(ValueError):
+                cipher.decrypt(payload, context)
 
     def test_payload_starts_with_a_fresh_iv(self):
         for key_length in KeyLength:
-            cipher = SessionCipher(key_length)
-            first, second = cipher.encrypt(b"same"), cipher.encrypt(b"same")
+            cipher = make_cipher(key_length)
+            first, second = cipher.encrypt(b"same", CONTEXT), cipher.encrypt(b"same", CONTEXT)
             with self.subTest(key_length=key_length):
                 self.assertNotEqual(first[: IV_BYTES[key_length]], second[: IV_BYTES[key_length]])
-                self.assertEqual(len(first) % IV_BYTES[key_length], 0)
-
-    def test_key_lengths_cannot_read_each_other(self):
-        payload = SessionCipher(KeyLength.AES_128).encrypt(b"secret message")
-        with self.assertRaises(ValueError):
-            SessionCipher(KeyLength.TRIPLE_DES_56).decrypt(payload)
+                self.assertEqual((len(first) - TAG_BYTES) % IV_BYTES[key_length], 0)
 
 
 if __name__ == "__main__":

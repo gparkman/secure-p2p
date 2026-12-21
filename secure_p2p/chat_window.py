@@ -9,12 +9,14 @@ from tkinter import filedialog, messagebox
 
 from secure_p2p.audio import AudioError, VoiceRecorder, play_wav
 from secure_p2p.chat_log import CiphertextLog, PlaintextLog
-from secure_p2p.cipher import KeyLength, SessionCipher
+from secure_p2p.cipher import KeyLength
 from secure_p2p.peer import (
+    OTHER_ROLE,
     AttachmentReceived,
     CiphertextShown,
     Closed,
     Connected,
+    FrameTooLargeError,
     NotConnectedError,
     Peer,
     PeerEvent,
@@ -52,6 +54,8 @@ CLEAR_BUTTON_WIDTH = 6
 WIDE_BUTTON_WIDTH = 10
 BROWSE_BUTTON_WIDTH = 8
 MEDIA_STATUS_HEIGHT = 115
+PASSWORD_ENTRY_WIDTH = 16
+PASSWORD_MASK = "•"
 NO_MEDIA_STAGED = "No file or voice clip selected."
 FILE_TYPES = [
     ("All Files", "*.*"),
@@ -61,7 +65,6 @@ FILE_TYPES = [
     ("Image Files", "*.png *.jpg *.jpeg *.gif *.bmp"),
 ]
 SPEAKER_LABELS = {Role.SERVER: "Server: ", Role.CLIENT: "Client: "}
-OTHER_ROLE = {Role.SERVER: Role.CLIENT, Role.CLIENT: Role.SERVER}
 
 # A file is read only when it's sent. A voice clip is already in memory.
 StagedMedia = Path | Attachment
@@ -93,11 +96,18 @@ class ChatWindow:
         self._role_choice = tk.StringVar(value=Role.SERVER.value)
         self._key_choice = tk.IntVar(value=KeyLength.AES_128.value)
         self._add_label(controls, "Mode:")
-        self._add_radio(controls, "Server User", self._role_choice, Role.SERVER.value)
-        self._add_radio(controls, "Client User", self._role_choice, Role.CLIENT.value)
+        self._add_radio(controls, "Server User", self._role_choice, Role.SERVER.value, self._on_role_change)
+        self._add_radio(controls, "Client User", self._role_choice, Role.CLIENT.value, self._on_role_change)
         self._add_label(controls, "    Key Length:")
-        self._add_radio(controls, "56-bit", self._key_choice, KeyLength.TRIPLE_DES_56.value)
-        self._add_radio(controls, "128-bit", self._key_choice, KeyLength.AES_128.value)
+        self._key_radios = [
+            self._add_radio(controls, "56-bit", self._key_choice, KeyLength.TRIPLE_DES_56.value),
+            self._add_radio(controls, "128-bit", self._key_choice, KeyLength.AES_128.value),
+        ]
+        self._add_label(controls, "    Password:")
+        self._password_entry = tk.Entry(
+            controls, show=PASSWORD_MASK, width=PASSWORD_ENTRY_WIDTH, font=ENTRY_FONT, bg=BOX_BACKGROUND, fg=TEXT_COLOR
+        )
+        self._password_entry.pack(side=tk.LEFT, padx=GAP)
         make_button(
             controls, "Start Server / Connect", self._start_session, color=ACCENT_BLUE, font=BOLD_FONT, height=1
         ).pack(side=tk.LEFT, padx=WIDE_GAP)
@@ -107,17 +117,29 @@ class ChatWindow:
     def _add_label(self, parent: tk.Misc, text: str) -> None:
         tk.Label(parent, text=text, bg=WINDOW_BACKGROUND, fg=TEXT_COLOR, font=FONT).pack(side=tk.LEFT, padx=GAP)
 
-    def _add_radio(self, parent: tk.Misc, text: str, variable: tk.Variable, value) -> None:
-        tk.Radiobutton(
+    def _add_radio(
+        self, parent: tk.Misc, text: str, variable: tk.Variable, value, command: Callable[[], None] | None = None
+    ) -> tk.Radiobutton:
+        radio = tk.Radiobutton(
             parent,
             text=text,
             variable=variable,
             value=value,
+            command=command,
             bg=WINDOW_BACKGROUND,
             fg=TEXT_COLOR,
+            disabledforeground=MUTED_TEXT_COLOR,
             selectcolor=BOX_BACKGROUND,
             font=FONT,
-        ).pack(side=tk.LEFT)
+        )
+        radio.pack(side=tk.LEFT)
+        return radio
+
+    def _on_role_change(self) -> None:
+        # The client follows whatever key length the server picks.
+        state = tk.NORMAL if self._role_choice.get() == Role.SERVER.value else tk.DISABLED
+        for radio in self._key_radios:
+            radio.config(state=state)
 
     def _build_left_column(self, parent: tk.Misc) -> None:
         column = tk.Frame(parent, bg=WINDOW_BACKGROUND)
@@ -212,11 +234,19 @@ class ChatWindow:
             self._root.after(UI_POLL_MS, self._run_ui_calls)
 
     def _start_session(self) -> None:
+        password = self._password_entry.get()
+        if not password:
+            messagebox.showerror("Missing Password", "Both people type the same password before connecting.")
+            return
         if self._peer is not None:
             self._peer.close()
         self._role = Role(self._role_choice.get())
-        cipher = SessionCipher(KeyLength(self._key_choice.get()))
-        peer = Peer(self._role, cipher, lambda event: self._call_on_ui(self._handle_peer_event, peer, event))
+        peer = Peer(
+            self._role,
+            KeyLength(self._key_choice.get()),
+            password,
+            lambda event: self._call_on_ui(self._handle_peer_event, peer, event),
+        )
         self._peer = peer
         self._disconnect_button.config(state=tk.DISABLED)
         peer.start()
@@ -264,12 +294,16 @@ class ChatWindow:
         peer = self._require_connected_peer()
         if peer is None:
             return
-        self._plaintext_log.add_message("You: ", body, self._role)
-        self._message_entry.delete("1.0", tk.END)
         try:
             peer.send_text(body)
+        except FrameTooLargeError as error:
+            messagebox.showerror("Message Too Long", f"Split it into shorter messages: {error}")
+            return
         except (OSError, NotConnectedError) as error:
             messagebox.showerror("Transmission Error", str(error))
+            return
+        self._plaintext_log.add_message("You: ", body, self._role)
+        self._message_entry.delete("1.0", tk.END)
 
     def _browse_for_file(self) -> None:
         chosen = filedialog.askopenfilename(filetypes=FILE_TYPES)

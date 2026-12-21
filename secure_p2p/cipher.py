@@ -1,15 +1,23 @@
 import os
 from enum import IntEnum
 
+from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.decrepit.ciphers.algorithms import TripleDES
-from cryptography.hazmat.primitives import hashes, padding
+from cryptography.hazmat.primitives import hashes, hmac, padding
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
 
-SHARED_PASSWORD = "sharedpassword"
-SALT = b"\x01" * 16
-PBKDF2_ITERATIONS = 100_000
-DERIVED_KEY_BYTES = 16
+from secure_p2p.protocol import BYTE_ORDER, KEY_LENGTH_BYTES
+
+PBKDF2_ITERATIONS = 600_000
+MASTER_KEY_BYTES = 32
+ENCRYPTION_KEY_BYTES = 16
+ENCRYPTION_KEY_LABEL = b"secure-p2p encryption key"
+MAC_KEY_BYTES = 32
+MAC_KEY_LABEL = b"secure-p2p mac key"
+TAG_BYTES = 32
+ASSOCIATED_DATA_LENGTH_BYTES = 2
 TRIPLE_DES_SUBKEY_BYTES = 8
 BITS_PER_BYTE = 8
 
@@ -31,28 +39,48 @@ _ALGORITHM_BY_KEY_LENGTH = {
 
 
 class SessionCipher:
-    """Each payload is a fresh CBC IV followed by the PKCS7-padded ciphertext."""
+    """Each payload is a fresh CBC IV, the PKCS7-padded ciphertext, then an HMAC-SHA256 tag over both.
 
-    def __init__(self, key_length: KeyLength, password: str = SHARED_PASSWORD, salt: bytes = SALT):
-        key_derivation = PBKDF2HMAC(
-            algorithm=hashes.SHA256(),
-            length=DERIVED_KEY_BYTES,
-            salt=salt,
-            iterations=PBKDF2_ITERATIONS,
-        )
-        self._algorithm = _ALGORITHM_BY_KEY_LENGTH[key_length](key_derivation.derive(password.encode()))
+    The tag also covers associated data that isn't sent, so a payload only decrypts in the context it was made for.
+    """
+
+    def __init__(self, key_length: KeyLength, password: str, salt: bytes, session_id: bytes):
+        master_key = PBKDF2HMAC(
+            algorithm=hashes.SHA256(), length=MASTER_KEY_BYTES, salt=salt, iterations=PBKDF2_ITERATIONS
+        ).derive(password.encode())
+        # With the key length in the label, a setup frame edited to downgrade it gives the two sides different keys.
+        context = session_id + key_length.to_bytes(KEY_LENGTH_BYTES, BYTE_ORDER)
+        key = _expand(master_key, ENCRYPTION_KEY_LABEL + context, ENCRYPTION_KEY_BYTES)
+        self._mac_key = _expand(master_key, MAC_KEY_LABEL + context, MAC_KEY_BYTES)
+        self._algorithm = _ALGORITHM_BY_KEY_LENGTH[key_length](key)
         self._block_bytes = self._algorithm.block_size // BITS_PER_BYTE
 
-    def encrypt(self, plaintext: bytes) -> bytes:
+    def encrypt(self, plaintext: bytes, associated_data: bytes) -> bytes:
         iv = os.urandom(self._block_bytes)
         padder = padding.PKCS7(self._algorithm.block_size).padder()
         padded = padder.update(plaintext) + padder.finalize()
         encryptor = Cipher(self._algorithm, modes.CBC(iv)).encryptor()
-        return iv + encryptor.update(padded) + encryptor.finalize()
+        sealed = iv + encryptor.update(padded) + encryptor.finalize()
+        return sealed + self._tag(associated_data, sealed).finalize()
 
-    def decrypt(self, payload: bytes) -> bytes:
-        iv, ciphertext = payload[: self._block_bytes], payload[self._block_bytes :]
+    def decrypt(self, payload: bytes, associated_data: bytes) -> bytes:
+        sealed, tag = payload[:-TAG_BYTES], payload[-TAG_BYTES:]
+        try:
+            self._tag(associated_data, sealed).verify(tag)
+        except InvalidSignature as error:
+            raise ValueError("frame failed its integrity check") from error
+        iv, ciphertext = sealed[: self._block_bytes], sealed[self._block_bytes :]
         decryptor = Cipher(self._algorithm, modes.CBC(iv)).decryptor()
         padded = decryptor.update(ciphertext) + decryptor.finalize()
         unpadder = padding.PKCS7(self._algorithm.block_size).unpadder()
         return unpadder.update(padded) + unpadder.finalize()
+
+    def _tag(self, associated_data: bytes, sealed: bytes) -> hmac.HMAC:
+        tag = hmac.HMAC(self._mac_key, hashes.SHA256())
+        # The length prefix keeps the boundary between associated data and payload unambiguous.
+        tag.update(len(associated_data).to_bytes(ASSOCIATED_DATA_LENGTH_BYTES, BYTE_ORDER) + associated_data + sealed)
+        return tag
+
+
+def _expand(master_key: bytes, label: bytes, length: int) -> bytes:
+    return HKDF(algorithm=hashes.SHA256(), length=length, salt=None, info=label).derive(master_key)

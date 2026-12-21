@@ -7,10 +7,13 @@ from secure_p2p.protocol import (
     Chunk,
     Disconnect,
     MalformedMessageError,
+    SessionSetup,
     Text,
     TransferStart,
     decode_message,
+    decode_setup,
     encode_message,
+    encode_setup,
     frame_payload,
     is_shown_as_ciphertext,
     split_attachment,
@@ -95,6 +98,17 @@ class AttachmentTransferTest(unittest.TestCase):
         self.assertTrue(is_shown_as_ciphertext(TransferStart("a", 1, is_voice=False)))
         self.assertFalse(is_shown_as_ciphertext(Chunk(b"x")))
         self.assertFalse(is_shown_as_ciphertext(Disconnect()))
+
+
+class SessionSetupTest(unittest.TestCase):
+    def test_layout_is_salt_then_session_id_then_key_length(self):
+        setup = SessionSetup(b"s" * 16, b"i" * 16, 128)
+        self.assertEqual(encode_setup(setup), b"s" * 16 + b"i" * 16 + b"\x00\x80")
+        self.assertEqual(decode_setup(encode_setup(setup)), setup)
+
+    def test_rejects_a_setup_of_the_wrong_size(self):
+        with self.assertRaises(MalformedMessageError):
+            decode_setup(b"short")
 
 
 if __name__ == "__main__":

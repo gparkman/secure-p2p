@@ -1,24 +1,31 @@
 """One side of a session. `on_event` is called from background threads."""
 
+import os
 import socket
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum
 
-from secure_p2p.cipher import SessionCipher
+from secure_p2p.cipher import KeyLength, SessionCipher
 from secure_p2p.protocol import (
     BYTE_ORDER,
     FRAME_LENGTH_BYTES,
+    MAX_FRAME_BYTES,
+    SALT_BYTES,
+    SESSION_ID_BYTES,
     Attachment,
     AttachmentAssembler,
     Chunk,
     Disconnect,
     Message,
+    SessionSetup,
     Text,
     TransferStart,
     decode_message,
+    decode_setup,
     encode_message,
+    encode_setup,
     frame_payload,
     is_shown_as_ciphertext,
     split_attachment,
@@ -34,11 +41,16 @@ DISCOVERY_INTERVAL_SECONDS = 1.0
 SOCKET_POLL_SECONDS = 1.0
 DISCOVERY_DATAGRAM_BYTES = 1024
 ADDRESS_ENCODING = "utf-8"
+SEQUENCE_BYTES = 8
+HELLO = b"secure-p2p hello"
 
 
 class Role(Enum):
     SERVER = "server"
     CLIENT = "client"
+
+
+OTHER_ROLE = {Role.SERVER: Role.CLIENT, Role.CLIENT: Role.SERVER}
 
 
 @dataclass(frozen=True)
@@ -78,6 +90,10 @@ class NotConnectedError(RuntimeError):
     pass
 
 
+class FrameTooLargeError(ValueError):
+    pass
+
+
 def find_local_ip() -> str:
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
         try:
@@ -91,13 +107,18 @@ class Peer:
     def __init__(
         self,
         role: Role,
-        cipher: SessionCipher,
+        key_length: KeyLength,
+        password: str,
         on_event: Callable[[PeerEvent], None],
         tcp_port: int = TCP_PORT,
         discovery_port: int = DISCOVERY_PORT,
     ):
         self._role = role
-        self._cipher = cipher
+        self._key_length = key_length
+        self._password = password
+        self._cipher: SessionCipher | None = None
+        self._sent_count = 0
+        self._received_count = 0
         self._on_event = on_event
         self._tcp_port = tcp_port
         self._discovery_port = discovery_port
@@ -111,7 +132,7 @@ class Peer:
 
     @property
     def is_connected(self) -> bool:
-        return self._connection is not None and not self._stopped.is_set()
+        return self._cipher is not None and not self._stopped.is_set()
 
     def start(self) -> None:
         threading.Thread(target=self._run, daemon=True).start()
@@ -147,6 +168,9 @@ class Peer:
         try:
             self._connection = self._accept_client() if self._role is Role.SERVER else self._connect_to_server()
             if self._connection is not None and not self._stopped.is_set():
+                cipher = self._agree_on_cipher(self._connection)
+                self._confirm_key(self._connection, cipher)
+                self._cipher = cipher
                 self._on_event(Connected())
                 self._receive_until_closed(self._connection)
         except (OSError, ValueError) as error:
@@ -164,6 +188,48 @@ class Peer:
         if self._role is Role.SERVER:
             return f"[!] Server error: {error}"
         return f"[!] Connection failed: {error}"
+
+    def _agree_on_cipher(self, connection: socket.socket) -> SessionCipher:
+        if self._role is Role.SERVER:
+            setup = SessionSetup(os.urandom(SALT_BYTES), os.urandom(SESSION_ID_BYTES), self._key_length)
+            connection.sendall(frame_payload(encode_setup(setup)))
+            key_length = self._key_length
+        else:
+            payload = _read_frame(connection)
+            if payload is None:
+                raise ConnectionError("the server closed before sending its setup")
+            setup = decode_setup(payload)
+            key_length = KeyLength(setup.key_length)
+            self._on_event(StatusChanged(f"[*] The server chose {key_length.value}-bit."))
+        return SessionCipher(key_length, self._password, setup.salt, setup.session_id)
+
+    def _confirm_key(self, connection: socket.socket, cipher: SessionCipher) -> None:
+        """Each side proves it holds the key by sealing a hello the other can open, before any chat is allowed."""
+        if self._role is Role.CLIENT:
+            connection.sendall(frame_payload(self._seal(cipher, HELLO)))
+        payload = _read_frame(connection)
+        if payload is None:
+            raise ConnectionError("the other side hung up, so the passwords probably don't match")
+        try:
+            is_hello = self._open(cipher, payload) == HELLO
+        except ValueError:
+            is_hello = False
+        if not is_hello:
+            raise ValueError("the other side typed a different password")
+        if self._role is Role.SERVER:
+            connection.sendall(frame_payload(self._seal(cipher, HELLO)))
+
+    def _seal(self, cipher: SessionCipher, plaintext: bytes) -> bytes:
+        payload = cipher.encrypt(plaintext, _associated_data(self._role, self._sent_count))
+        if len(payload) > MAX_FRAME_BYTES:
+            raise FrameTooLargeError(f"that is {len(payload)} bytes encrypted, over the {MAX_FRAME_BYTES} byte limit")
+        self._sent_count += 1
+        return payload
+
+    def _open(self, cipher: SessionCipher, payload: bytes) -> bytes:
+        plaintext = cipher.decrypt(payload, _associated_data(OTHER_ROLE[self._role], self._received_count))
+        self._received_count += 1
+        return plaintext
 
     def _accept_client(self) -> socket.socket | None:
         local_ip = find_local_ip()
@@ -246,7 +312,7 @@ class Peer:
             payload = _read_frame(connection)
             if payload is None:
                 return
-            message = decode_message(self._cipher.decrypt(payload))
+            message = decode_message(self._open(self._cipher, payload))
             if is_shown_as_ciphertext(message):
                 self._on_event(CiphertextShown(payload))
             finished = None
@@ -264,21 +330,29 @@ class Peer:
                 self._on_event(AttachmentReceived(finished))
 
     def _send(self, message: Message) -> None:
-        connection = self._connection
-        if connection is None or self._stopped.is_set():
+        connection, cipher = self._connection, self._cipher
+        if connection is None or cipher is None or self._stopped.is_set():
             raise NotConnectedError("No active connection!")
-        payload = self._cipher.encrypt(encode_message(message))
         with self._frame_lock:
+            payload = self._seal(cipher, encode_message(message))
             connection.sendall(frame_payload(payload))
         if is_shown_as_ciphertext(message):
             self._on_event(CiphertextShown(payload))
+
+
+def _associated_data(sender: Role, sequence: int) -> bytes:
+    """Binds a frame to who sent it and where it sits in the stream, so a replayed or reflected frame fails its tag."""
+    return sender.value.encode(ADDRESS_ENCODING) + sequence.to_bytes(SEQUENCE_BYTES, BYTE_ORDER)
 
 
 def _read_frame(connection: socket.socket) -> bytes | None:
     header = _read_exactly(connection, FRAME_LENGTH_BYTES)
     if header is None:
         return None
-    return _read_exactly(connection, int.from_bytes(header, BYTE_ORDER))
+    size = int.from_bytes(header, BYTE_ORDER)
+    if size > MAX_FRAME_BYTES:
+        raise ValueError(f"frame of {size} bytes is over the {MAX_FRAME_BYTES} byte limit")
+    return _read_exactly(connection, size)
 
 
 def _read_exactly(connection: socket.socket, size: int) -> bytes | None:

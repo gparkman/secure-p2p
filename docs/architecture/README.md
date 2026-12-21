@@ -29,9 +29,9 @@ docs/         # architecture and coding standards
 ## The main parts
 
 1. `main()` in `__main__.py` creates the Tk root and a `ChatWindow`.
-2. `ChatWindow` builds the window. **Start Server / Connect** makes a `Peer` with the chosen role and a `SessionCipher` for the chosen key length.
+2. `ChatWindow` builds the window. **Start Server / Connect** makes a `Peer` with the chosen role, key length and password.
 3. `Peer` finds the other side, holds the TCP connection, encrypts and decrypts frames, and reports `PeerEvent` values.
-4. `SessionCipher` derives one key per session and encrypts each message with a fresh IV.
+4. `SessionCipher` turns the password and the server's salt into a master key with PBKDF2, derives the encryption and MAC keys with HKDF, encrypts each message with a fresh IV, and tags it with HMAC-SHA256.
 5. `protocol.py` encodes each `Message`, splits an `Attachment` into a header and 64 KiB chunks, and `AttachmentAssembler` rebuilds it.
 6. `PlaintextLog` and `CiphertextLog` in `chat_log.py` show the conversation. `VoiceRecorder` and `play_wav` in `audio.py` record and play voice clips.
 
@@ -55,7 +55,7 @@ flowchart LR
     F -->|PeerEvent via queue| G[ChatWindow._handle_peer_event]
 ```
 
-A frame is a 4-byte length followed by the IV and ciphertext. Before encryption, every message is one type byte followed by its body:
+A frame is a 4-byte length followed by its payload. The first frame of a session is the server's `SessionSetup`, unencrypted. It holds a 16-byte salt, a 16-byte session ID and a 2-byte key length. Next, the client and then the server each send an encrypted hello. A side that can't open the other's hello closes the connection, so a wrong password fails before any chat. Every later payload is the IV, the ciphertext and a 32-byte HMAC-SHA256 tag. The tag also covers the sender's role and the frame's sequence number in its direction. Neither is sent, because each side counts frames itself. Before encryption, every message is one type byte followed by its body:
 
 | Type | Body |
 | --- | --- |
@@ -73,7 +73,7 @@ Nothing. Messages and received files live in memory until the window closes. **D
 
 ## What it depends on
 
-- `cryptography` gives PBKDF2, AES, TripleDES and PKCS7. Only `cipher.py` imports it. TripleDES needs version 43 or later.
+- `cryptography` gives PBKDF2, HKDF, HMAC, AES, TripleDES and PKCS7. Only `cipher.py` imports it. TripleDES needs version 43 or later.
 - `sounddevice` and `numpy` record and play audio. Only `audio.py` imports them.
 - `Pillow` makes image thumbnails. Only `chat_log.py` imports it.
 
@@ -85,6 +85,8 @@ The tests use `unittest`, one file per module. `tests/test_peer.py` starts a rea
 
 - attachment: a file or voice clip with its name and bytes.
 - discovery: the server's UDP broadcast of its address.
-- frame: a 4-byte length followed by one encrypted message.
-- key length: 56 for TripleDES or 128 for AES. Both sides must pick the same one.
+- frame: a 4-byte length followed by one encrypted message. A length over 128 KiB closes the connection.
+- key length: 56 for TripleDES or 128 for AES. The server picks it, and the client follows.
+- salt: 16 random bytes the server sends first, so the same password gives a new master key each session.
+- session ID: 16 random bytes the server sends with the salt. HKDF mixes it into the session key.
 - staged media: the file or voice clip waiting for **Send Staged**.

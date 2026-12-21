@@ -4,19 +4,33 @@ import unittest
 
 from secure_p2p.cipher import KeyLength, SessionCipher
 from secure_p2p.peer import (
+    HELLO,
     AttachmentReceived,
     CiphertextShown,
     Closed,
     Connected,
+    FrameTooLargeError,
     NotConnectedError,
     Peer,
     Role,
     StatusChanged,
     TextReceived,
+    _associated_data,
+    find_local_ip,
 )
-from secure_p2p.protocol import CHUNK_SIZE, Attachment
+from secure_p2p.protocol import (
+    CHUNK_SIZE,
+    FRAME_LENGTH_BYTES,
+    MAX_FRAME_BYTES,
+    Attachment,
+    Text,
+    decode_setup,
+    encode_message,
+    frame_payload,
+)
 
 EVENT_TIMEOUT_SECONDS = 10
+PASSWORD = "correct horse"
 
 
 def find_free_port(kind: socket.SocketKind) -> int:
@@ -29,11 +43,10 @@ class PeerSessionTest(unittest.TestCase):
     """A real server and client on this machine, found through the UDP broadcast."""
 
     def setUp(self):
-        cipher = SessionCipher(KeyLength.AES_128)
         tcp_port, discovery_port = find_free_port(socket.SOCK_STREAM), find_free_port(socket.SOCK_DGRAM)
         self.server_events, self.client_events = queue.Queue(), queue.Queue()
-        self.server = Peer(Role.SERVER, cipher, self.server_events.put, tcp_port, discovery_port)
-        self.client = Peer(Role.CLIENT, cipher, self.client_events.put, tcp_port, discovery_port)
+        self.server = Peer(Role.SERVER, KeyLength.AES_128, PASSWORD, self.server_events.put, tcp_port, discovery_port)
+        self.client = Peer(Role.CLIENT, KeyLength.AES_128, PASSWORD, self.client_events.put, tcp_port, discovery_port)
         self.server.start()
         self.client.start()
         self.wait_for(self.server_events, Connected)
@@ -89,7 +102,6 @@ class PeerRestartTest(unittest.TestCase):
     """Pressing Start again replaces the session, so its ports must be free right away."""
 
     def test_a_new_session_can_reuse_the_ports_at_once(self):
-        cipher = SessionCipher(KeyLength.AES_128)
         tcp_port, discovery_port = find_free_port(socket.SOCK_STREAM), find_free_port(socket.SOCK_DGRAM)
         expected_first_status = {
             Role.SERVER: "[*] Server active on",
@@ -98,11 +110,11 @@ class PeerRestartTest(unittest.TestCase):
         for role, expected in expected_first_status.items():
             with self.subTest(role=role):
                 first_events, second_events = queue.Queue(), queue.Queue()
-                first = Peer(role, cipher, first_events.put, tcp_port, discovery_port)
+                first = Peer(role, KeyLength.AES_128, PASSWORD, first_events.put, tcp_port, discovery_port)
                 first.start()
                 first_events.get(timeout=EVENT_TIMEOUT_SECONDS)
                 first.close()
-                second = Peer(role, cipher, second_events.put, tcp_port, discovery_port)
+                second = Peer(role, KeyLength.AES_128, PASSWORD, second_events.put, tcp_port, discovery_port)
                 second.start()
                 statuses = [second_events.get(timeout=EVENT_TIMEOUT_SECONDS).text]
                 if role is Role.CLIENT:
@@ -113,6 +125,125 @@ class PeerRestartTest(unittest.TestCase):
                 second.close()
                 self.assertTrue(statuses[0].startswith(expected), statuses)
                 self.assertFalse(any("Address already in use" in status for status in statuses), statuses)
+
+
+class OversizedFrameTest(unittest.TestCase):
+    def test_a_frame_over_the_limit_closes_the_connection(self):
+        tcp_port, discovery_port = find_free_port(socket.SOCK_STREAM), find_free_port(socket.SOCK_DGRAM)
+        events = queue.Queue()
+        server = Peer(Role.SERVER, KeyLength.AES_128, PASSWORD, events.put, tcp_port, discovery_port)
+        server.start()
+        self.addCleanup(server.close)
+        events.get(timeout=EVENT_TIMEOUT_SECONDS)
+        with socket.create_connection((find_local_ip(), tcp_port)) as attacker:
+            attacker.sendall((MAX_FRAME_BYTES + 1).to_bytes(4, "big"))
+            statuses = []
+            while not isinstance(event := events.get(timeout=EVENT_TIMEOUT_SECONDS), Closed):
+                if isinstance(event, StatusChanged):
+                    statuses.append(event.text)
+        self.assertTrue(any("over the" in status for status in statuses), statuses)
+
+
+class WrongPasswordTest(unittest.TestCase):
+    def test_a_wrong_password_fails_before_the_chat_opens(self):
+        tcp_port, discovery_port = find_free_port(socket.SOCK_STREAM), find_free_port(socket.SOCK_DGRAM)
+        server_events, client_events = queue.Queue(), queue.Queue()
+        server = Peer(Role.SERVER, KeyLength.AES_128, PASSWORD, server_events.put, tcp_port, discovery_port)
+        client = Peer(Role.CLIENT, KeyLength.AES_128, "wrong guess", client_events.put, tcp_port, discovery_port)
+        for peer in (server, client):
+            peer.start()
+            self.addCleanup(peer.close)
+        for events, expected in (
+            (server_events, "[!] Disconnected. Error: the other side typed a different password"),
+            (client_events, "[!] Disconnected. Error: the other side hung up, so the passwords probably don't match"),
+        ):
+            seen = []
+            while not isinstance(event := events.get(timeout=EVENT_TIMEOUT_SECONDS), Closed):
+                seen.append(event)
+            self.assertNotIn(Connected(), seen)
+            self.assertIn(StatusChanged(expected), seen)
+        with self.assertRaises(NotConnectedError):
+            client.send_text("anyone there?")
+
+
+class TooLongTextTest(unittest.TestCase):
+    def test_a_text_too_long_for_one_frame_is_refused_and_the_chat_goes_on(self):
+        tcp_port, discovery_port = find_free_port(socket.SOCK_STREAM), find_free_port(socket.SOCK_DGRAM)
+        server_events, client_events = queue.Queue(), queue.Queue()
+        server = Peer(Role.SERVER, KeyLength.AES_128, PASSWORD, server_events.put, tcp_port, discovery_port)
+        client = Peer(Role.CLIENT, KeyLength.AES_128, PASSWORD, client_events.put, tcp_port, discovery_port)
+        for peer in (server, client):
+            peer.start()
+            self.addCleanup(peer.close)
+        while not isinstance(client_events.get(timeout=EVENT_TIMEOUT_SECONDS), Connected):
+            pass
+        with self.assertRaises(FrameTooLargeError):
+            client.send_text("x" * MAX_FRAME_BYTES)
+        client.send_text("short")
+        while not isinstance(event := server_events.get(timeout=EVENT_TIMEOUT_SECONDS), TextReceived):
+            pass
+        self.assertEqual(event.body, "short")
+
+
+class KeyLengthTest(unittest.TestCase):
+    def test_the_client_follows_the_servers_key_length(self):
+        tcp_port, discovery_port = find_free_port(socket.SOCK_STREAM), find_free_port(socket.SOCK_DGRAM)
+        server_events, client_events = queue.Queue(), queue.Queue()
+        server = Peer(Role.SERVER, KeyLength.TRIPLE_DES_56, PASSWORD, server_events.put, tcp_port, discovery_port)
+        client = Peer(Role.CLIENT, KeyLength.AES_128, PASSWORD, client_events.put, tcp_port, discovery_port)
+        for peer in (server, client):
+            peer.start()
+            self.addCleanup(peer.close)
+        statuses = []
+        while not isinstance(event := client_events.get(timeout=EVENT_TIMEOUT_SECONDS), Connected):
+            statuses.append(event)
+        self.assertIn(StatusChanged("[*] The server chose 56-bit."), statuses)
+        client.send_text("same cipher")
+        while not isinstance(event := server_events.get(timeout=EVENT_TIMEOUT_SECONDS), TextReceived):
+            pass
+        self.assertEqual(event.body, "same cipher")
+
+
+class ForgedFrameTest(unittest.TestCase):
+    """A hand-made client that knows the password but sends frames out of place."""
+
+    def connect_raw_client(self):
+        tcp_port, discovery_port = find_free_port(socket.SOCK_STREAM), find_free_port(socket.SOCK_DGRAM)
+        events = queue.Queue()
+        server = Peer(Role.SERVER, KeyLength.AES_128, PASSWORD, events.put, tcp_port, discovery_port)
+        server.start()
+        self.addCleanup(server.close)
+        events.get(timeout=EVENT_TIMEOUT_SECONDS)
+        client = socket.create_connection((find_local_ip(), tcp_port))
+        self.addCleanup(client.close)
+        reader = client.makefile("rb")
+        self.addCleanup(reader.close)
+        setup = decode_setup(reader.read(int.from_bytes(reader.read(FRAME_LENGTH_BYTES), "big")))
+        cipher = SessionCipher(KeyLength(setup.key_length), PASSWORD, setup.salt, setup.session_id)
+        client.sendall(frame_payload(cipher.encrypt(HELLO, _associated_data(Role.CLIENT, 0))))
+        server_hello = reader.read(int.from_bytes(reader.read(FRAME_LENGTH_BYTES), "big"))
+        self.assertEqual(cipher.decrypt(server_hello, _associated_data(Role.SERVER, 0)), HELLO)
+        return events, client, cipher
+
+    def drain_until_closed(self, events):
+        seen = []
+        while not isinstance(event := events.get(timeout=EVENT_TIMEOUT_SECONDS), Closed):
+            seen.append(event)
+        return seen
+
+    def test_a_replayed_frame_closes_the_connection(self):
+        events, client, cipher = self.connect_raw_client()
+        frame = frame_payload(cipher.encrypt(encode_message(Text("once")), _associated_data(Role.CLIENT, 1)))
+        client.sendall(frame + frame)
+        seen = self.drain_until_closed(events)
+        self.assertEqual([event for event in seen if isinstance(event, TextReceived)], [TextReceived("once")])
+        self.assertIn(StatusChanged("[!] Disconnected. Error: frame failed its integrity check"), seen)
+
+    def test_a_reflected_frame_closes_the_connection(self):
+        events, client, cipher = self.connect_raw_client()
+        client.sendall(frame_payload(cipher.encrypt(encode_message(Text("echo")), _associated_data(Role.SERVER, 1))))
+        seen = self.drain_until_closed(events)
+        self.assertNotIn(TextReceived("echo"), seen)
 
 
 if __name__ == "__main__":

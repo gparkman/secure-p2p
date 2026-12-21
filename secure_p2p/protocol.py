@@ -3,10 +3,16 @@ from dataclasses import dataclass
 from enum import IntEnum
 
 CHUNK_SIZE = 64 * 1024
+# Room for one chunk plus its type byte, IV and padding. Anything bigger comes from a broken or hostile peer.
+MAX_FRAME_BYTES = 2 * CHUNK_SIZE
 VOICE_FILE_NAME = "voice_message.wav"
 FRAME_LENGTH_BYTES = 4
 NAME_LENGTH_BYTES = 2
 SIZE_BYTES = 8
+SALT_BYTES = 16
+SESSION_ID_BYTES = 16
+KEY_LENGTH_BYTES = 2
+SETUP_BYTES = SALT_BYTES + SESSION_ID_BYTES + KEY_LENGTH_BYTES
 BYTE_ORDER = "big"
 TEXT_ENCODING = "utf-8"
 
@@ -137,6 +143,28 @@ class AttachmentAssembler:
         self._transfer = None
         self._received = bytearray()
         return attachment
+
+
+@dataclass(frozen=True)
+class SessionSetup:
+    """The server's first frame, sent unencrypted."""
+
+    salt: bytes
+    session_id: bytes
+    key_length: int
+
+
+def encode_setup(setup: SessionSetup) -> bytes:
+    return setup.salt + setup.session_id + setup.key_length.to_bytes(KEY_LENGTH_BYTES, BYTE_ORDER)
+
+
+def decode_setup(payload: bytes) -> SessionSetup:
+    if len(payload) != SETUP_BYTES:
+        raise MalformedMessageError(f"setup frame is {len(payload)} bytes, not {SETUP_BYTES}")
+    session_id_end = SALT_BYTES + SESSION_ID_BYTES
+    return SessionSetup(
+        payload[:SALT_BYTES], payload[SALT_BYTES:session_id_end], int.from_bytes(payload[session_id_end:], BYTE_ORDER)
+    )
 
 
 def frame_payload(payload: bytes) -> bytes:
