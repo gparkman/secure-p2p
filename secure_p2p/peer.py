@@ -42,6 +42,7 @@ SOCKET_POLL_SECONDS = 1.0
 DISCOVERY_DATAGRAM_BYTES = 1024
 ADDRESS_ENCODING = "utf-8"
 SEQUENCE_BYTES = 8
+REKEY_EVERY_FRAMES = 24
 HELLO = b"secure-p2p hello"
 
 
@@ -71,6 +72,10 @@ class Closed:
 @dataclass(frozen=True)
 class CiphertextShown:
     payload: bytes
+    sender: "Role"
+    iv: bytes
+    sequence: int
+    generation: int
 
 
 @dataclass(frozen=True)
@@ -206,30 +211,36 @@ class Peer:
     def _confirm_key(self, connection: socket.socket, cipher: SessionCipher) -> None:
         """Each side proves it holds the key by sealing a hello the other can open, before any chat is allowed."""
         if self._role is Role.CLIENT:
-            connection.sendall(frame_payload(self._seal(cipher, HELLO)))
+            connection.sendall(frame_payload(self._seal(cipher, HELLO)[0]))
         payload = _read_frame(connection)
         if payload is None:
             raise ConnectionError("the other side hung up, so the passwords probably don't match")
         try:
-            is_hello = self._open(cipher, payload) == HELLO
+            is_hello = self._open(cipher, payload)[0] == HELLO
         except ValueError:
             is_hello = False
         if not is_hello:
             raise ValueError("the other side typed a different password")
         if self._role is Role.SERVER:
-            connection.sendall(frame_payload(self._seal(cipher, HELLO)))
+            connection.sendall(frame_payload(self._seal(cipher, HELLO)[0]))
 
-    def _seal(self, cipher: SessionCipher, plaintext: bytes) -> bytes:
-        payload = cipher.encrypt(plaintext, _associated_data(self._role, self._sent_count))
+    def _seal(self, cipher: SessionCipher, plaintext: bytes) -> tuple[bytes, CiphertextShown]:
+        sequence = self._sent_count
+        generation = sequence // REKEY_EVERY_FRAMES
+        payload = cipher.encrypt(plaintext, _associated_data(self._role, sequence), generation)
         if len(payload) > MAX_FRAME_BYTES:
             raise FrameTooLargeError(f"that is {len(payload)} bytes encrypted, over the {MAX_FRAME_BYTES} byte limit")
         self._sent_count += 1
-        return payload
+        return payload, CiphertextShown(payload, self._role, payload[: cipher.iv_bytes], sequence, generation)
 
-    def _open(self, cipher: SessionCipher, payload: bytes) -> bytes:
-        plaintext = cipher.decrypt(payload, _associated_data(OTHER_ROLE[self._role], self._received_count))
+    def _open(self, cipher: SessionCipher, payload: bytes) -> tuple[bytes, CiphertextShown]:
+        sequence = self._received_count
+        generation = sequence // REKEY_EVERY_FRAMES
+        plaintext = cipher.decrypt(payload, _associated_data(OTHER_ROLE[self._role], sequence), generation)
         self._received_count += 1
-        return plaintext
+        return plaintext, CiphertextShown(
+            payload, OTHER_ROLE[self._role], payload[: cipher.iv_bytes], sequence, generation
+        )
 
     def _accept_client(self) -> socket.socket | None:
         local_ip = find_local_ip()
@@ -312,9 +323,10 @@ class Peer:
             payload = _read_frame(connection)
             if payload is None:
                 return
-            message = decode_message(self._open(self._cipher, payload))
+            plaintext, shown = self._open(self._cipher, payload)
+            message = decode_message(plaintext)
             if is_shown_as_ciphertext(message):
-                self._on_event(CiphertextShown(payload))
+                self._on_event(shown)
             finished = None
             match message:
                 case Text(body):
@@ -334,10 +346,10 @@ class Peer:
         if connection is None or cipher is None or self._stopped.is_set():
             raise NotConnectedError("No active connection!")
         with self._frame_lock:
-            payload = self._seal(cipher, encode_message(message))
+            payload, shown = self._seal(cipher, encode_message(message))
             connection.sendall(frame_payload(payload))
         if is_shown_as_ciphertext(message):
-            self._on_event(CiphertextShown(payload))
+            self._on_event(shown)
 
 
 def _associated_data(sender: Role, sequence: int) -> bytes:

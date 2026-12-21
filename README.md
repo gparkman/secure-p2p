@@ -1,6 +1,6 @@
 # Secure-P2P
 
-Secure-P2P is a two-person chat app for a local network, written in Python with Tkinter. It sends text, files, images and voice clips, encrypted with 128-bit AES or 56-bit TripleDES. The window shows each message as plaintext on the left and as the hex ciphertext that crossed the network on the right.
+Secure-P2P is a two-person chat app for a local network, written in Python with Tkinter. It sends text, files, images and voice clips, encrypted with 128-bit AES or 56-bit TripleDES. The window shows each message as plaintext on the left and as the hex ciphertext that crossed the network on the right, labeled with its sender, sequence number, key generation and IV.
 
 **Status:** Every feature below works. The tests cover the cipher, the wire protocol, WAV encoding and a real server and client on one machine. There is no CI yet.
 
@@ -16,7 +16,7 @@ Secure-P2P is a two-person chat app for a local network, written in Python with 
 
 ## Security
 
-This app demonstrates the ciphers. It doesn't protect real secrets. Both sides turn the shared password into a master key with PBKDF2-SHA256, 600,000 rounds, and a random salt the server sends when the client connects. HKDF-SHA256 then derives the session key from the master key, a random session ID and the key length, so each session gets a new key. Every frame carries an HMAC-SHA256 tag over its IV, its ciphertext, who sent it and its place in the stream, so a changed, replayed or reflected frame closes the connection. Before any chat, each side sends an encrypted hello that the other must open, which proves both typed the same password.
+This app demonstrates the ciphers. It doesn't protect real secrets. Both sides turn the shared password into a master key with PBKDF2-SHA256, 600,000 rounds, and a random salt the server sends when the client connects. HKDF-SHA256 then derives the session key from the master key, a random session ID and the key length, so each session gets a new key. Every frame carries an HMAC-SHA256 tag over its IV, its ciphertext, who sent it and its place in the stream, so a changed, replayed or reflected frame closes the connection. Before any chat, each side sends an encrypted hello that the other must open, which proves both typed the same password. Each direction moves to a new key every 24 frames, which keeps TripleDES far below the roughly 32 GB it can safely encrypt under one key.
 
 ## Requirements
 
@@ -59,7 +59,7 @@ ruff format --check .
 ruff check .
 ```
 
-The unit tests cover the cipher, tampered, replayed and reflected frames, a wrong password, an oversized frame, the wire format, file chunking, WAV encoding, image previews of corrupt files, restarting a session on the same ports, and a real server and client that find each other over UDP on this machine. The tests don't open the window or touch the microphone or speakers. No CI runs on pull requests yet.
+The unit tests cover the cipher, tampered, replayed and reflected frames, rekeying while both sides send at once, a wrong password, an oversized frame, the wire format, file chunking, WAV encoding, image previews of corrupt files, restarting a session on the same ports, and a real server and client that find each other over UDP on this machine. The tests don't open the window or touch the microphone or speakers. No CI runs on pull requests yet.
 
 ## Documentation
 

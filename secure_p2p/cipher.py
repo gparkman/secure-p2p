@@ -18,6 +18,7 @@ MAC_KEY_BYTES = 32
 MAC_KEY_LABEL = b"secure-p2p mac key"
 TAG_BYTES = 32
 ASSOCIATED_DATA_LENGTH_BYTES = 2
+GENERATION_BYTES = 4
 TRIPLE_DES_SUBKEY_BYTES = 8
 BITS_PER_BYTE = 8
 
@@ -48,38 +49,47 @@ class SessionCipher:
         master_key = PBKDF2HMAC(
             algorithm=hashes.SHA256(), length=MASTER_KEY_BYTES, salt=salt, iterations=PBKDF2_ITERATIONS
         ).derive(password.encode())
+        self._master_key = master_key
         # With the key length in the label, a setup frame edited to downgrade it gives the two sides different keys.
-        context = session_id + key_length.to_bytes(KEY_LENGTH_BYTES, BYTE_ORDER)
-        key = _expand(master_key, ENCRYPTION_KEY_LABEL + context, ENCRYPTION_KEY_BYTES)
-        self._mac_key = _expand(master_key, MAC_KEY_LABEL + context, MAC_KEY_BYTES)
-        self._algorithm = _ALGORITHM_BY_KEY_LENGTH[key_length](key)
-        self._block_bytes = self._algorithm.block_size // BITS_PER_BYTE
+        self._context = session_id + key_length.to_bytes(KEY_LENGTH_BYTES, BYTE_ORDER)
+        self._make_algorithm = _ALGORITHM_BY_KEY_LENGTH[key_length]
+        self.iv_bytes = self._keys(0)[0].block_size // BITS_PER_BYTE
 
-    def encrypt(self, plaintext: bytes, associated_data: bytes) -> bytes:
-        iv = os.urandom(self._block_bytes)
-        padder = padding.PKCS7(self._algorithm.block_size).padder()
+    def encrypt(self, plaintext: bytes, associated_data: bytes, generation: int) -> bytes:
+        algorithm, mac_key = self._keys(generation)
+        iv = os.urandom(self.iv_bytes)
+        padder = padding.PKCS7(algorithm.block_size).padder()
         padded = padder.update(plaintext) + padder.finalize()
-        encryptor = Cipher(self._algorithm, modes.CBC(iv)).encryptor()
+        encryptor = Cipher(algorithm, modes.CBC(iv)).encryptor()
         sealed = iv + encryptor.update(padded) + encryptor.finalize()
-        return sealed + self._tag(associated_data, sealed).finalize()
+        return sealed + _tag(mac_key, associated_data, sealed).finalize()
 
-    def decrypt(self, payload: bytes, associated_data: bytes) -> bytes:
+    def decrypt(self, payload: bytes, associated_data: bytes, generation: int) -> bytes:
+        algorithm, mac_key = self._keys(generation)
         sealed, tag = payload[:-TAG_BYTES], payload[-TAG_BYTES:]
         try:
-            self._tag(associated_data, sealed).verify(tag)
+            _tag(mac_key, associated_data, sealed).verify(tag)
         except InvalidSignature as error:
             raise ValueError("frame failed its integrity check") from error
-        iv, ciphertext = sealed[: self._block_bytes], sealed[self._block_bytes :]
-        decryptor = Cipher(self._algorithm, modes.CBC(iv)).decryptor()
+        iv, ciphertext = sealed[: self.iv_bytes], sealed[self.iv_bytes :]
+        decryptor = Cipher(algorithm, modes.CBC(iv)).decryptor()
         padded = decryptor.update(ciphertext) + decryptor.finalize()
-        unpadder = padding.PKCS7(self._algorithm.block_size).unpadder()
+        unpadder = padding.PKCS7(algorithm.block_size).unpadder()
         return unpadder.update(padded) + unpadder.finalize()
 
-    def _tag(self, associated_data: bytes, sealed: bytes) -> hmac.HMAC:
-        tag = hmac.HMAC(self._mac_key, hashes.SHA256())
-        # The length prefix keeps the boundary between associated data and payload unambiguous.
-        tag.update(len(associated_data).to_bytes(ASSOCIATED_DATA_LENGTH_BYTES, BYTE_ORDER) + associated_data + sealed)
-        return tag
+    def _keys(self, generation: int) -> tuple[algorithms.AES | TripleDES, bytes]:
+        # HKDF costs microseconds, so each frame derives its generation's keys instead of caching them.
+        context = self._context + generation.to_bytes(GENERATION_BYTES, BYTE_ORDER)
+        key = _expand(self._master_key, ENCRYPTION_KEY_LABEL + context, ENCRYPTION_KEY_BYTES)
+        mac_key = _expand(self._master_key, MAC_KEY_LABEL + context, MAC_KEY_BYTES)
+        return self._make_algorithm(key), mac_key
+
+
+def _tag(mac_key: bytes, associated_data: bytes, sealed: bytes) -> hmac.HMAC:
+    tag = hmac.HMAC(mac_key, hashes.SHA256())
+    # The length prefix keeps the boundary between associated data and payload unambiguous.
+    tag.update(len(associated_data).to_bytes(ASSOCIATED_DATA_LENGTH_BYTES, BYTE_ORDER) + associated_data + sealed)
+    return tag
 
 
 def _expand(master_key: bytes, label: bytes, length: int) -> bytes:

@@ -6,7 +6,7 @@ from pathlib import Path
 
 from PIL import Image, ImageTk
 
-from secure_p2p.peer import Role
+from secure_p2p.peer import CiphertextShown, Role
 from secure_p2p.protocol import Attachment
 from secure_p2p.theme import (
     ACCENT_BLUE,
@@ -146,10 +146,14 @@ class CiphertextLog:
     def __init__(self, parent: tk.Misc):
         self.frame, self._text = _make_log_frame(parent, "Ciphertext Chat Log")
 
-    def add_payload(self, payload: bytes) -> None:
-        shown = payload.hex()
-        if len(shown) > MAX_SHOWN_HEX_CHARS:
-            hidden_count = len(shown) - MAX_SHOWN_HEX_CHARS
-            shown = shown[:MAX_SHOWN_HEX_CHARS] + f"\n... [Truncated {hidden_count} hex chars for UI performance]"
+    def add_frame(self, frame: CiphertextShown) -> None:
         with _open_for_append(self._text) as text:
-            text.insert(tk.END, shown + "\n")
+            text.insert(tk.END, describe_frame(frame) + "\n")
+
+
+def describe_frame(frame: CiphertextShown) -> str:
+    shown = frame.payload.hex()
+    if len(shown) > MAX_SHOWN_HEX_CHARS:
+        hidden_count = len(shown) - MAX_SHOWN_HEX_CHARS
+        shown = shown[:MAX_SHOWN_HEX_CHARS] + f"\n... [Truncated {hidden_count} hex chars for UI performance]"
+    return f"[{frame.sender.value} #{frame.sequence} | key {frame.generation} | IV {frame.iv.hex()}]\n{shown}"

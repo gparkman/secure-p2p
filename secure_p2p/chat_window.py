@@ -268,8 +268,8 @@ class ChatWindow:
                 self._disconnect_button.config(state=tk.NORMAL)
             case Closed():
                 self._disconnect_button.config(state=tk.DISABLED)
-            case CiphertextShown(payload):
-                self._ciphertext_log.add_payload(payload)
+            case CiphertextShown():
+                self._ciphertext_log.add_frame(event)
             case TextReceived(body):
                 self._plaintext_log.add_message(SPEAKER_LABELS[other_role], body, other_role)
             case AttachmentReceived(attachment):

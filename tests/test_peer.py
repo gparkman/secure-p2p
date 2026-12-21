@@ -1,10 +1,12 @@
 import queue
 import socket
+import threading
 import unittest
 
 from secure_p2p.cipher import KeyLength, SessionCipher
 from secure_p2p.peer import (
     HELLO,
+    REKEY_EVERY_FRAMES,
     AttachmentReceived,
     CiphertextShown,
     Closed,
@@ -74,10 +76,33 @@ class PeerSessionTest(unittest.TestCase):
 
     def test_ciphertext_is_shown_on_both_sides(self):
         self.client.send_text("secret")
-        sent = self.wait_for(self.client_events, CiphertextShown).payload
-        received = self.wait_for(self.server_events, CiphertextShown).payload
+        sent = self.wait_for(self.client_events, CiphertextShown)
+        received = self.wait_for(self.server_events, CiphertextShown)
         self.assertEqual(sent, received)
-        self.assertNotIn(b"secret", sent)
+        self.assertNotIn(b"secret", sent.payload)
+        self.assertEqual((sent.sender, sent.sequence, sent.generation), (Role.CLIENT, 1, 0))
+        self.assertEqual(sent.iv, sent.payload[: len(sent.iv)])
+
+    def test_rekeys_while_both_sides_send_at_once(self):
+        count = 3 * REKEY_EVERY_FRAMES
+        senders = [
+            threading.Thread(target=lambda peer=peer: [peer.send_text(f"{index}") for index in range(count)])
+            for peer in (self.client, self.server)
+        ]
+        for sender in senders:
+            sender.start()
+        for sender in senders:
+            sender.join()
+        for events, sender in ((self.server_events, Role.CLIENT), (self.client_events, Role.SERVER)):
+            bodies, generations = [], set()
+            while len(bodies) < count:
+                event = events.get(timeout=EVENT_TIMEOUT_SECONDS)
+                if isinstance(event, TextReceived):
+                    bodies.append(event.body)
+                elif isinstance(event, CiphertextShown) and event.sender is sender:
+                    generations.add(event.generation)
+            self.assertEqual(bodies, [f"{index}" for index in range(count)])
+            self.assertEqual(generations, set(range(count // REKEY_EVERY_FRAMES + 1)))
 
     def test_file_and_voice_arrive_whole(self):
         photo = Attachment("photo.png", bytes(range(256)) * (CHUNK_SIZE // 64))
@@ -220,9 +245,9 @@ class ForgedFrameTest(unittest.TestCase):
         self.addCleanup(reader.close)
         setup = decode_setup(reader.read(int.from_bytes(reader.read(FRAME_LENGTH_BYTES), "big")))
         cipher = SessionCipher(KeyLength(setup.key_length), PASSWORD, setup.salt, setup.session_id)
-        client.sendall(frame_payload(cipher.encrypt(HELLO, _associated_data(Role.CLIENT, 0))))
+        client.sendall(frame_payload(cipher.encrypt(HELLO, _associated_data(Role.CLIENT, 0), 0)))
         server_hello = reader.read(int.from_bytes(reader.read(FRAME_LENGTH_BYTES), "big"))
-        self.assertEqual(cipher.decrypt(server_hello, _associated_data(Role.SERVER, 0)), HELLO)
+        self.assertEqual(cipher.decrypt(server_hello, _associated_data(Role.SERVER, 0), 0), HELLO)
         return events, client, cipher
 
     def drain_until_closed(self, events):
@@ -233,7 +258,7 @@ class ForgedFrameTest(unittest.TestCase):
 
     def test_a_replayed_frame_closes_the_connection(self):
         events, client, cipher = self.connect_raw_client()
-        frame = frame_payload(cipher.encrypt(encode_message(Text("once")), _associated_data(Role.CLIENT, 1)))
+        frame = frame_payload(cipher.encrypt(encode_message(Text("once")), _associated_data(Role.CLIENT, 1), 0))
         client.sendall(frame + frame)
         seen = self.drain_until_closed(events)
         self.assertEqual([event for event in seen if isinstance(event, TextReceived)], [TextReceived("once")])
@@ -241,7 +266,7 @@ class ForgedFrameTest(unittest.TestCase):
 
     def test_a_reflected_frame_closes_the_connection(self):
         events, client, cipher = self.connect_raw_client()
-        client.sendall(frame_payload(cipher.encrypt(encode_message(Text("echo")), _associated_data(Role.SERVER, 1))))
+        client.sendall(frame_payload(cipher.encrypt(encode_message(Text("echo")), _associated_data(Role.SERVER, 1), 0)))
         seen = self.drain_until_closed(events)
         self.assertNotIn(TextReceived("echo"), seen)
 
