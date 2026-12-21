@@ -6,8 +6,8 @@ Secure-P2P is a two-person chat app for a local network, written in Python with 
 
 ## What it does
 
-- One person starts as the **Server User**. It listens on TCP port 5000 and broadcasts its address on UDP port 5001 every second.
-- The other starts as the **Client User**. It waits for that broadcast, then connects. Both people stay on the same local network, and nobody types an IP address.
+- One person starts as the **Server User**. It listens on TCP port 5000, or the port typed in **Port**, and broadcasts its address and port on UDP port 5001 every second.
+- The other starts as the **Client User**. With **Server IP** left blank, it waits for that broadcast, then connects, so nobody on the same local network types an address. To reach a server on another network, type its IP and port instead. The server's router must forward that port.
 - Both sides type the same password before they connect. The server picks the key length, and the client follows it. If the passwords differ, both sides say so and nothing is sent. 128-bit uses AES. 56-bit uses two-key TripleDES.
 - Text messages send with Return. Shift+Return adds a new line. A text over about 128 KiB is refused, so split it or send it as a file.
 - **Browse...** stages any file. **Record Voice** records from the microphone until you press it again. **Send Staged** encrypts and sends either one.
@@ -48,7 +48,7 @@ python -m secure_p2p
 2. In the second window, choose **Client User**, type the same password, then press **Start Server / Connect**. The client uses whatever key length the server chose. The client finds the server within a second or two.
 3. Type a message, or stage a file or voice clip and press **Send Staged**.
 
-The server uses TCP port 5000, and discovery uses UDP port 5001. If a firewall asks, allow Python to accept incoming connections. The first recording asks for microphone permission.
+The server uses TCP port 5000 unless you type another, and discovery uses UDP port 5001. If a firewall asks, allow Python to accept incoming connections. The first recording asks for microphone permission.
 
 ## Test
 
