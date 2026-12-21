@@ -1,92 +1,106 @@
-# Architecture
+# architecture
 
-Secure-P2P is a Tkinter app that lets two people on one local network chat and swap files and voice clips over an encrypted TCP connection. The window shows each message's ciphertext next to its plaintext.
+Secure-P2P is a Tkinter app that lets two people chat and swap files and voice clips over an encrypted, authenticated TCP connection. the window shows each message's ciphertext next to its plaintext.
 
-## Where the code lives
+## where the code lives
 
 ```
-secure_p2p/   # cipher, wire protocol, networking, audio and the window
-tests/        # one test file per tested module
+secure_p2p/   # cipher, wire protocol, channel, discovery, session, audio and the window
+tests/        # unit tests and real sessions on one machine
 docs/         # architecture and coding standards
 ```
 
-- `cipher.py`, `protocol.py` and `peer.py` never import Tkinter, so tests run them without a window.
-- `protocol.py` is pure. It turns messages into bytes and back.
-- Only `chat_window.py`, `chat_log.py` and `theme.py` touch widgets, and only from the Tk thread.
+- each layer imports only the ones before it: `protocol.py`, `cipher.py`, `channel.py`, `peer.py`, then the window. `discovery.py` stands alone, and `peer.py` and the window use it.
+- none of those but the window import Tkinter, so tests run them without one.
+- `protocol.py` is pure. it turns messages into bytes and back.
+- only `chat_window.py`, `chat_log.py` and `theme.py` touch widgets, and only from the Tk thread.
 
-## Where to make common changes
+## where to make common changes
 
-| Change | Files |
+| change | files |
 | --- | --- |
-| Add a message type | `protocol.py`, then `Peer._receive_until_closed`, then `tests/test_protocol.py` |
-| Add a peer event the window shows | `peer.py`, then `ChatWindow._handle_peer_event` |
-| Change a cipher or the key derivation | `cipher.py`, then `tests/test_cipher.py` |
-| Change a port or discovery timing | constants at the top of `peer.py` |
-| Add a control | `chat_window.py` |
-| Change how a log row looks | `chat_log.py` |
-| Change a colour or font | `theme.py` |
+| add a message type | `protocol.py`, then `Peer._receive_until_closed`, then `tests/test_protocol.py` |
+| add a peer event the window shows | `peer.py`, then `ChatWindow._handle_peer_event` |
+| change a cipher or the key derivation | `cipher.py`, then `tests/test_cipher.py` |
+| change the handshake or the rekey interval | `channel.py`, then `tests/test_peer.py` |
+| change a port | `TCP_PORT` in `peer.py`, `DISCOVERY_PORT` in `discovery.py` |
+| add a control | `chat_window.py` |
+| change how a log row looks | `chat_log.py` |
+| change a colour or font | `theme.py` |
 
-## The main parts
+## the main parts
 
 1. `main()` in `__main__.py` creates the Tk root and a `ChatWindow`.
-2. `ChatWindow` builds the window. **Start Server / Connect** makes a `Peer` with the chosen role, key length and password.
-3. `Peer` finds the other side, holds the TCP connection, encrypts and decrypts frames, and reports `PeerEvent` values.
-4. `SessionCipher` turns the password and the server's salt into a master key with PBKDF2, derives the encryption and MAC keys with HKDF, encrypts each message with a fresh IV, and tags it with HMAC-SHA256.
-5. `protocol.py` encodes each `Message`, splits an `Attachment` into a header and 64 KiB chunks, and `AttachmentAssembler` rebuilds it.
-6. `PlaintextLog` and `CiphertextLog` in `chat_log.py` show the conversation. `VoiceRecorder` and `play_wav` in `audio.py` record and play voice clips.
+2. `ChatWindow` builds the window. **Start Server / Connect** makes a `Peer` with the chosen role, key length, password, port and, for a client, an optional server IP.
+3. `Peer` runs the session. it accepts or makes the TCP connection, opens a `SecureChannel` on it, and reports `PeerEvent` values. `discovery.py` finds the server when no IP was typed.
+4. `SecureChannel` owns everything that must agree about one connection: the socket, the cipher and the frame count in each direction. it sends or reads the setup frame and runs the hello exchange. the counts give each frame its sequence number and key generation.
+5. `SessionCipher` turns the password and salt into a master key with PBKDF2, derives each generation's encryption and MAC keys with HKDF, encrypts with CBC and a fresh IV, and tags with HMAC-SHA256.
+6. `protocol.py` encodes each `Message` and the `SessionSetup`, splits an `Attachment` into a header and 64 KiB chunks, and `AttachmentAssembler` rebuilds it.
+7. `PlaintextLog` and `CiphertextLog` in `chat_log.py` show the conversation. `VoiceRecorder` and `play_wav` in `audio.py` record and play voice clips.
 
-## How it runs
+## how it runs
 
-- **Tk thread.** Runs every widget update. `ChatWindow._run_ui_calls` drains a queue every 50 ms. Other threads reach the window only through `ChatWindow._call_on_ui`.
-- **Peer thread.** One per session. It connects, then reads frames until the connection ends.
-- **Broadcast thread.** The server sends `ip:port` over UDP once a second until a client connects. The client ignores any datagram that isn't a valid IP and port, because any machine on the network can send to the discovery port. A client given a server IP skips discovery.
-- **Send threads.** **Send Staged** sends on a short-lived thread so a large file doesn't freeze the window. One lock keeps frames from interleaving, and another lets only one attachment send at a time.
-- **Audio.** `sounddevice` calls `VoiceRecorder` from its own thread. Playback runs on a short-lived thread.
+- **Tk thread.** runs every widget update. `ChatWindow._run_ui_calls` drains a queue every 50 ms. other threads reach the window only through `ChatWindow._call_on_ui`.
+- **peer thread.** one per session. it connects, runs the handshake, then reads frames until the connection ends. a waiting server also sends `ip:port` over UDP once a second here. the client ignores any datagram that isn't a valid IP address and port, because any machine on the network can send to the discovery port. a client given a server IP skips discovery.
+- **send threads.** **Send Staged** sends on a short-lived thread so a large file doesn't freeze the window. a lock in the channel keeps frames from interleaving and guards the sent-frame count, and one in the peer lets only one attachment send at a time.
+- **audio.** `sounddevice` calls `VoiceRecorder` from its own thread. playback runs on a short-lived thread.
 
-## How data moves through it
+## how data moves through it
 
 ```mermaid
 flowchart LR
     A[ChatWindow] -->|Text or Attachment| B[Peer._send]
-    B -->|encode_message| C[SessionCipher.encrypt]
-    C -->|frame_payload| D[(TCP)]
-    D -->|_read_frame| E[SessionCipher.decrypt]
+    B -->|encode_message| C[SecureChannel.send]
+    C -->|encrypt, frame_payload| D[(TCP)]
+    D -->|decrypt| E[SecureChannel.receive]
     E -->|decode_message| F[Peer._receive_until_closed]
     F -->|PeerEvent via queue| G[ChatWindow._handle_peer_event]
 ```
 
-A frame is a 4-byte length followed by its payload. The first frame of a session is the server's `SessionSetup`, unencrypted. It holds a 16-byte salt, a 16-byte session ID and a 2-byte key length. Next, the client and then the server each send an encrypted hello. A side that can't open the other's hello closes the connection, so a wrong password fails before any chat. Every later payload is the IV, the ciphertext and a 32-byte HMAC-SHA256 tag. The tag also covers the sender's role and the frame's sequence number in its direction. Neither is sent, because each side counts frames itself. The keys change every 24 frames in each direction. The key generation is the sequence number divided by 24, and HKDF mixes it into both keys, so the two directions never have to agree on when to rekey. Before encryption, every message is one type byte followed by its body:
+## wire format
 
-| Type | Body |
+a frame is a 4-byte length followed by its payload. a length over 128 KiB closes the connection, and a send that would exceed it raises `FrameTooLargeError` without sending.
+
+1. **setup.** the server's first frame is a `SessionSetup`, unencrypted: a 16-byte salt, a 16-byte session id and a 2-byte key length.
+2. **hello.** the client and then the server each send an encrypted `secure-p2p hello`. a side that can't open the other's hello closes the connection, so a wrong password fails before any chat.
+3. **messages.** every later payload is the IV, the CBC ciphertext and a 32-byte HMAC-SHA256 tag.
+
+the tag also covers the sender's role and the frame's sequence number in its direction. neither is sent, because each side counts frames itself, so a replayed or reflected frame fails its tag. the hello is frame 0 in each direction. the key generation is the sequence number divided by 24, and HKDF mixes it, the session id and the key length into both keys, so each direction rekeys every 24 frames without any message to agree on it.
+
+before encryption, every message is one type byte followed by its body:
+
+| type | body |
 | --- | --- |
 | 0, text | UTF-8 text |
-| 1, file header | 2-byte name length, the UTF-8 name, 8-byte size |
-| 2, chunk | Up to 64 KiB of the file or clip |
-| 3, disconnect | Nothing |
-| 4, voice header | 8-byte size |
+| 1, file header | 1 byte that is 1 for a voice clip, a 2-byte name length, the UTF-8 name, an 8-byte size |
+| 2, chunk | up to 64 KiB of the file or clip |
+| 3, disconnect | nothing |
 
-All integers are big-endian. `tests/test_protocol.py` pins the layout. Text and transfer headers show their hex payload in the ciphertext log. Chunks don't.
+all integers are big-endian, and `tests/test_protocol.py` pins the layouts. text and file headers show their hex payload in the ciphertext log. chunks don't.
 
-## What it stores
+## what it stores
 
-Nothing. Messages and received files live in memory until the window closes. **Download** writes a file only where the user picks.
+nothing. messages and received files live in memory until the window closes. **Download** writes a file only where the user picks.
 
-## What it depends on
+## what it depends on
 
-- `cryptography` gives PBKDF2, HKDF, HMAC, AES, TripleDES and PKCS7. Only `cipher.py` imports it. TripleDES needs version 43 or later.
-- `sounddevice` and `numpy` record and play audio. Only `audio.py` imports them.
-- `Pillow` makes image thumbnails. Only `chat_log.py` imports it.
+- `cryptography` gives PBKDF2, HKDF, HMAC, AES, TripleDES and PKCS7. only `cipher.py` imports it. TripleDES needs version 43 or later.
+- `sounddevice` and `numpy` record and play audio. only `audio.py` imports them.
+- `Pillow` makes image thumbnails. only `chat_log.py` imports it.
 
-## How the tests are organized
+## how the tests are organized
 
-The tests use `unittest`, one file per module. `tests/test_peer.py` starts a real server and client on spare ports, so it covers discovery and TCP too. The window, microphone and speakers have no automated tests. Commands are in [Test](../../README.md#test).
+the tests use `unittest`, in files named after the module they test. `tests/test_peer.py` starts real servers and clients on spare ports, so it covers the channel, discovery, typed addresses and TCP too. a hand-made client there sends oversized, replayed and reflected frames. the window, microphone and speakers have no automated tests. commands are in [test](../../README.md#test).
 
-## Words this project uses
+## words this project uses
 
 - attachment: a file or voice clip with its name and bytes.
+- channel: one TCP connection with its cipher and frame counts, open once both sides prove the password.
 - discovery: the server's UDP broadcast of its address and port.
-- frame: a 4-byte length followed by one encrypted message. A length over 128 KiB closes the connection.
-- key length: 56 for TripleDES or 128 for AES. The server picks it, and the client follows.
+- frame: a 4-byte length followed by its payload.
+- key generation: a frame's sequence number divided by 24. each generation has its own keys.
+- key length: 56 for TripleDES or 128 for AES. the server picks it, and the client follows.
 - salt: 16 random bytes the server sends first, so the same password gives a new master key each session.
-- session ID: 16 random bytes the server sends with the salt. HKDF mixes it into the session key.
+- sequence number: a frame's position in its direction, counted from 0 by both sides and never sent.
+- session id: 16 random bytes the server sends with the salt. HKDF mixes it into every key.
 - staged media: the file or voice clip waiting for **Send Staged**.

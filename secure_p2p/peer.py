@@ -1,59 +1,38 @@
 """One side of a session. `on_event` is called from background threads."""
 
-import ipaddress
-import os
 import socket
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass
-from enum import Enum
 
-from secure_p2p.cipher import KeyLength, SessionCipher
+from secure_p2p.channel import SecureChannel
+from secure_p2p.cipher import KeyLength
+from secure_p2p.discovery import (
+    DATAGRAM_BYTES,
+    DISCOVERY_PORT,
+    announce_server,
+    bind_announcement_listener,
+    find_local_ip,
+    parse_announcement,
+)
 from secure_p2p.protocol import (
-    BYTE_ORDER,
-    FRAME_LENGTH_BYTES,
-    MAX_FRAME_BYTES,
-    SALT_BYTES,
-    SESSION_ID_BYTES,
     Attachment,
     AttachmentAssembler,
     Chunk,
     Disconnect,
     Message,
-    SessionSetup,
+    Role,
     Text,
     TransferStart,
     decode_message,
-    decode_setup,
     encode_message,
-    encode_setup,
-    frame_payload,
     is_shown_as_ciphertext,
     split_attachment,
 )
 
 TCP_PORT = 5000
-DISCOVERY_PORT = 5001
-BROADCAST_ADDRESS = "255.255.255.255"
-LOOPBACK_ADDRESS = "127.0.0.1"
-# Connecting a UDP socket sends nothing. It only makes the OS pick the outgoing interface.
-ROUTE_PROBE_ADDRESS = ("10.255.255.255", 1)
-DISCOVERY_INTERVAL_SECONDS = 1.0
+# A waiting server announces itself, and a waiting peer notices close(), this often.
 SOCKET_POLL_SECONDS = 1.0
-DISCOVERY_DATAGRAM_BYTES = 1024
-ADDRESS_ENCODING = "utf-8"
-SEQUENCE_BYTES = 8
-MAX_PORT = 65535
-REKEY_EVERY_FRAMES = 24
-HELLO = b"secure-p2p hello"
-
-
-class Role(Enum):
-    SERVER = "server"
-    CLIENT = "client"
-
-
-OTHER_ROLE = {Role.SERVER: Role.CLIENT, Role.CLIENT: Role.SERVER}
 
 
 @dataclass(frozen=True)
@@ -93,19 +72,6 @@ class NotConnectedError(RuntimeError):
     pass
 
 
-class FrameTooLargeError(ValueError):
-    pass
-
-
-def find_local_ip() -> str:
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
-        try:
-            probe.connect(ROUTE_PROBE_ADDRESS)
-            return probe.getsockname()[0]
-        except OSError:
-            return LOOPBACK_ADDRESS
-
-
 class Peer:
     def __init__(
         self,
@@ -120,24 +86,22 @@ class Peer:
         self._role = role
         self._key_length = key_length
         self._password = password
-        self._cipher: SessionCipher | None = None
-        self._sent_count = 0
-        self._received_count = 0
         self._on_event = on_event
         self._tcp_port = tcp_port
         self._discovery_port = discovery_port
         self._server_ip = server_ip
         self._stopped = threading.Event()
         self._connection: socket.socket | None = None
+        # Set once the password is confirmed, so having a channel means the chat is open.
+        self._channel: SecureChannel | None = None
         # close() closes this under the lock, so a new session can bind the port as soon as close() returns.
         self._listener: socket.socket | None = None
         self._listener_lock = threading.Lock()
-        self._frame_lock = threading.Lock()
         self._attachment_lock = threading.Lock()
 
     @property
     def is_connected(self) -> bool:
-        return self._cipher is not None and not self._stopped.is_set()
+        return self._channel is not None and not self._stopped.is_set()
 
     def start(self) -> None:
         threading.Thread(target=self._run, daemon=True).start()
@@ -173,19 +137,20 @@ class Peer:
         try:
             self._connection = self._accept_client() if self._role is Role.SERVER else self._connect_to_server()
             if self._connection is not None and not self._stopped.is_set():
-                cipher = self._agree_on_cipher(self._connection)
-                self._confirm_key(self._connection, cipher)
-                self._cipher = cipher
+                self._channel = self._open_channel(self._connection)
                 self._on_event(Connected())
-                self._receive_until_closed(self._connection)
+                self._receive_until_closed(self._channel)
         except (OSError, ValueError) as error:
             if not self._stopped.is_set():
-                self._on_event(StatusChanged(self._describe_failure(error)))
+                self._report(self._describe_failure(error))
         finally:
             self._stopped.set()
             if self._connection is not None:
                 self._connection.close()
             self._on_event(Closed())
+
+    def _report(self, status: str) -> None:
+        self._on_event(StatusChanged(status))
 
     def _describe_failure(self, error: Exception) -> str:
         if self._connection is not None:
@@ -194,50 +159,12 @@ class Peer:
             return f"[!] Server error: {error}"
         return f"[!] Connection failed: {error}"
 
-    def _agree_on_cipher(self, connection: socket.socket) -> SessionCipher:
-        if self._role is Role.SERVER:
-            setup = SessionSetup(os.urandom(SALT_BYTES), os.urandom(SESSION_ID_BYTES), self._key_length)
-            connection.sendall(frame_payload(encode_setup(setup)))
-            key_length = self._key_length
-        else:
-            payload = _read_frame(connection)
-            if payload is None:
-                raise ConnectionError("the server closed before sending its setup")
-            setup = decode_setup(payload)
-            key_length = KeyLength(setup.key_length)
-            self._on_event(StatusChanged(f"[*] The server chose {key_length.value}-bit."))
-        return SessionCipher(key_length, self._password, setup.salt, setup.session_id)
-
-    def _confirm_key(self, connection: socket.socket, cipher: SessionCipher) -> None:
-        """Each side proves it holds the key by sealing a hello the other can open, before any chat is allowed."""
+    def _open_channel(self, connection: socket.socket) -> SecureChannel:
+        channel = SecureChannel.agree(connection, self._role, self._key_length, self._password)
         if self._role is Role.CLIENT:
-            connection.sendall(frame_payload(self._seal(cipher, HELLO)))
-        payload = _read_frame(connection)
-        if payload is None:
-            raise ConnectionError("the other side hung up, so the passwords probably don't match")
-        try:
-            is_hello = self._open(cipher, payload) == HELLO
-        except ValueError:
-            is_hello = False
-        if not is_hello:
-            raise ValueError("the other side typed a different password")
-        if self._role is Role.SERVER:
-            connection.sendall(frame_payload(self._seal(cipher, HELLO)))
-
-    def _seal(self, cipher: SessionCipher, plaintext: bytes) -> bytes:
-        sequence = self._sent_count
-        payload = cipher.encrypt(plaintext, _associated_data(self._role, sequence), sequence // REKEY_EVERY_FRAMES)
-        if len(payload) > MAX_FRAME_BYTES:
-            raise FrameTooLargeError(f"that is {len(payload)} bytes encrypted, over the {MAX_FRAME_BYTES} byte limit")
-        self._sent_count += 1
-        return payload
-
-    def _open(self, cipher: SessionCipher, payload: bytes) -> bytes:
-        sequence = self._received_count
-        associated_data = _associated_data(OTHER_ROLE[self._role], sequence)
-        plaintext = cipher.decrypt(payload, associated_data, sequence // REKEY_EVERY_FRAMES)
-        self._received_count += 1
-        return plaintext
+            self._report(f"[*] The server chose {channel.key_length.value}-bit.")
+        channel.confirm_password()
+        return channel
 
     def _accept_client(self) -> socket.socket | None:
         local_ip = find_local_ip()
@@ -246,48 +173,37 @@ class Peer:
             return None
         with listener:
             listener.settimeout(SOCKET_POLL_SECONDS)
-            self._on_event(StatusChanged(f"[*] Server active on {local_ip}:{self._tcp_port}."))
-            threading.Thread(target=self._broadcast_address, args=(local_ip,), daemon=True).start()
+            self._report(f"[*] Server active on {local_ip}:{self._tcp_port}.")
             while not self._stopped.is_set():
+                announce_server(local_ip, self._tcp_port, self._discovery_port)
                 try:
                     connection, address = listener.accept()
                 except TimeoutError:
                     continue
                 connection.settimeout(None)
-                self._on_event(StatusChanged(f"[+] Client connected from {address[0]}!"))
+                self._report(f"[+] Client connected from {address[0]}!")
                 return connection
         return None
-
-    def _broadcast_address(self, local_ip: str) -> None:
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as broadcaster:
-            broadcaster.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
-            while self._connection is None and not self._stopped.is_set():
-                try:
-                    announcement = f"{local_ip}:{self._tcp_port}".encode(ADDRESS_ENCODING)
-                    broadcaster.sendto(announcement, (BROADCAST_ADDRESS, self._discovery_port))
-                except OSError:
-                    pass  # No broadcast-capable network yet. Keep trying until a client connects.
-                self._stopped.wait(DISCOVERY_INTERVAL_SECONDS)
 
     def _connect_to_server(self) -> socket.socket | None:
         if self._server_ip:
             address = (self._server_ip, self._tcp_port)
-            self._on_event(StatusChanged(f"[*] Connecting to {address[0]}:{address[1]}..."))
+            self._report(f"[*] Connecting to {address[0]}:{address[1]}...")
         else:
             address = self._discover_server()
             if address is None or self._stopped.is_set():
                 return None
-            self._on_event(StatusChanged(f"[+] Found server at {address[0]}:{address[1]}! Connecting..."))
+            self._report(f"[+] Found server at {address[0]}:{address[1]}! Connecting...")
         connection = socket.create_connection(address)
-        self._on_event(StatusChanged("[+] Successfully connected to server!"))
+        self._report("[+] Successfully connected to server!")
         return connection
 
     def _discover_server(self) -> tuple[str, int] | None:
-        self._on_event(StatusChanged("[*] Searching for server on local network..."))
+        self._report("[*] Searching for server on local network...")
         try:
-            listener = self._hold_listener(self._bind_discovery_listener)
+            listener = self._hold_listener(lambda: bind_announcement_listener(self._discovery_port))
         except OSError as error:
-            self._on_event(StatusChanged(f"[!] UDP Bind error: {error}"))
+            self._report(f"[!] UDP Bind error: {error}")
             return None
         if listener is None:
             return None
@@ -295,7 +211,7 @@ class Peer:
             listener.settimeout(SOCKET_POLL_SECONDS)
             while not self._stopped.is_set():
                 try:
-                    datagram, _ = listener.recvfrom(DISCOVERY_DATAGRAM_BYTES)
+                    datagram, _ = listener.recvfrom(DATAGRAM_BYTES)
                 except TimeoutError:
                     continue
                 address = parse_announcement(datagram)
@@ -310,24 +226,14 @@ class Peer:
             self._listener = open_listener()
             return self._listener
 
-    def _bind_discovery_listener(self) -> socket.socket:
-        listener = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        try:
-            listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            listener.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
-            listener.bind(("", self._discovery_port))
-        except OSError:
-            listener.close()
-            raise
-        return listener
-
-    def _receive_until_closed(self, connection: socket.socket) -> None:
+    def _receive_until_closed(self, channel: SecureChannel) -> None:
         assembler = AttachmentAssembler()
         while not self._stopped.is_set():
-            payload = _read_frame(connection)
-            if payload is None:
+            received = channel.receive()
+            if received is None:
                 return
-            message = decode_message(self._open(self._cipher, payload))
+            payload, plaintext = received
+            message = decode_message(plaintext)
             if is_shown_as_ciphertext(message):
                 self._on_event(CiphertextShown(payload))
             finished = None
@@ -339,54 +245,15 @@ class Peer:
                 case Chunk():
                     finished = assembler.add_chunk(message)
                 case Disconnect():
-                    self._on_event(StatusChanged("[*] You have been disconnected."))
+                    self._report("[*] You have been disconnected.")
                     return
             if finished is not None:
                 self._on_event(AttachmentReceived(finished))
 
     def _send(self, message: Message) -> None:
-        connection, cipher = self._connection, self._cipher
-        if connection is None or cipher is None or self._stopped.is_set():
+        channel = self._channel
+        if channel is None or self._stopped.is_set():
             raise NotConnectedError("No active connection!")
-        with self._frame_lock:
-            payload = self._seal(cipher, encode_message(message))
-            connection.sendall(frame_payload(payload))
+        payload = channel.send(encode_message(message))
         if is_shown_as_ciphertext(message):
             self._on_event(CiphertextShown(payload))
-
-
-def parse_announcement(datagram: bytes) -> tuple[str, int] | None:
-    """Any machine on the network can send to the discovery port, so anything but `ip:port` is ignored."""
-    ip, _, port = datagram.decode(ADDRESS_ENCODING, errors="replace").rpartition(":")
-    try:
-        ipaddress.ip_address(ip)
-    except ValueError:
-        return None
-    if not port.isdigit() or not 0 < int(port) <= MAX_PORT:
-        return None
-    return ip, int(port)
-
-
-def _associated_data(sender: Role, sequence: int) -> bytes:
-    """Binds a frame to who sent it and where it sits in the stream, so a replayed or reflected frame fails its tag."""
-    return sender.value.encode(ADDRESS_ENCODING) + sequence.to_bytes(SEQUENCE_BYTES, BYTE_ORDER)
-
-
-def _read_frame(connection: socket.socket) -> bytes | None:
-    header = _read_exactly(connection, FRAME_LENGTH_BYTES)
-    if header is None:
-        return None
-    size = int.from_bytes(header, BYTE_ORDER)
-    if size > MAX_FRAME_BYTES:
-        raise ValueError(f"frame of {size} bytes is over the {MAX_FRAME_BYTES} byte limit")
-    return _read_exactly(connection, size)
-
-
-def _read_exactly(connection: socket.socket, size: int) -> bytes | None:
-    received = bytearray()
-    while len(received) < size:
-        piece = connection.recv(size - len(received))
-        if not piece:
-            return None
-        received.extend(piece)
-    return bytes(received)

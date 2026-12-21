@@ -1,12 +1,13 @@
 from collections.abc import Iterator
 from dataclasses import dataclass
-from enum import IntEnum
+from enum import Enum, IntEnum
 
 CHUNK_SIZE = 64 * 1024
 # Room for one chunk plus its type byte, IV, padding and tag. Anything bigger comes from a broken or hostile peer.
 MAX_FRAME_BYTES = 2 * CHUNK_SIZE
 VOICE_FILE_NAME = "voice_message.wav"
 FRAME_LENGTH_BYTES = 4
+IS_VOICE_BYTES = 1
 NAME_LENGTH_BYTES = 2
 SIZE_BYTES = 8
 SALT_BYTES = 16
@@ -17,12 +18,20 @@ BYTE_ORDER = "big"
 TEXT_ENCODING = "utf-8"
 
 
+class Role(Enum):
+    SERVER = "server"
+    CLIENT = "client"
+
+    @property
+    def other(self) -> "Role":
+        return Role.CLIENT if self is Role.SERVER else Role.SERVER
+
+
 class MessageType(IntEnum):
     TEXT = 0
     FILE_HEADER = 1
     CHUNK = 2
     DISCONNECT = 3
-    VOICE_HEADER = 4
 
 
 @dataclass(frozen=True)
@@ -65,6 +74,10 @@ class MalformedMessageError(ValueError):
     pass
 
 
+class FrameTooLargeError(ValueError):
+    pass
+
+
 def is_shown_as_ciphertext(message: Message) -> bool:
     """Chunks would flood the ciphertext log, and a disconnect has nothing to show."""
     return isinstance(message, (Text, TransferStart))
@@ -74,12 +87,10 @@ def encode_message(message: Message) -> bytes:
     match message:
         case Text(body):
             return bytes([MessageType.TEXT]) + body.encode(TEXT_ENCODING)
-        case TransferStart(size=size, is_voice=True):
-            return bytes([MessageType.VOICE_HEADER]) + size.to_bytes(SIZE_BYTES, BYTE_ORDER)
-        case TransferStart(name, size, is_voice=False):
+        case TransferStart(name, size, is_voice):
             name_bytes = name.encode(TEXT_ENCODING)
             return (
-                bytes([MessageType.FILE_HEADER])
+                bytes([MessageType.FILE_HEADER, is_voice])
                 + len(name_bytes).to_bytes(NAME_LENGTH_BYTES, BYTE_ORDER)
                 + name_bytes
                 + size.to_bytes(SIZE_BYTES, BYTE_ORDER)
@@ -102,12 +113,14 @@ def decode_message(plaintext: bytes) -> Message:
         case MessageType.TEXT:
             return Text(body.decode(TEXT_ENCODING))
         case MessageType.FILE_HEADER:
-            name_end = NAME_LENGTH_BYTES + int.from_bytes(body[:NAME_LENGTH_BYTES], BYTE_ORDER)
-            name = body[NAME_LENGTH_BYTES:name_end].decode(TEXT_ENCODING)
+            name_start = IS_VOICE_BYTES + NAME_LENGTH_BYTES
+            if len(body) < name_start:
+                raise MalformedMessageError("file header too short")
+            name_end = name_start + int.from_bytes(body[IS_VOICE_BYTES:name_start], BYTE_ORDER)
             size = int.from_bytes(body[name_end : name_end + SIZE_BYTES], BYTE_ORDER)
-            return TransferStart(name, size, is_voice=False)
-        case MessageType.VOICE_HEADER:
-            return TransferStart(VOICE_FILE_NAME, int.from_bytes(body[:SIZE_BYTES], BYTE_ORDER), is_voice=True)
+            if body[0]:
+                return TransferStart(VOICE_FILE_NAME, size, is_voice=True)
+            return TransferStart(body[name_start:name_end].decode(TEXT_ENCODING), size, is_voice=False)
         case MessageType.CHUNK:
             return Chunk(body)
         case MessageType.DISCONNECT:
@@ -168,4 +181,6 @@ def decode_setup(payload: bytes) -> SessionSetup:
 
 
 def frame_payload(payload: bytes) -> bytes:
+    if len(payload) > MAX_FRAME_BYTES:
+        raise FrameTooLargeError(f"that is {len(payload)} bytes encrypted, over the {MAX_FRAME_BYTES} byte limit")
     return len(payload).to_bytes(FRAME_LENGTH_BYTES, BYTE_ORDER) + payload

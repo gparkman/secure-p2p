@@ -6,8 +6,7 @@ from pathlib import Path
 
 from PIL import Image, ImageTk
 
-from secure_p2p.peer import Role
-from secure_p2p.protocol import Attachment
+from secure_p2p.protocol import Attachment, Role
 from secure_p2p.theme import (
     ACCENT_BLUE,
     BOLD_FONT,

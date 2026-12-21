@@ -1,7 +1,7 @@
 import tkinter as tk
 from collections.abc import Callable
 
-from secure_p2p.peer import Role
+from secure_p2p.protocol import Role
 
 WINDOW_BACKGROUND = "#e4e4e0"
 BOX_BACKGROUND = "#FFFFFF"

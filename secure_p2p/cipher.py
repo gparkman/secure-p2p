@@ -46,10 +46,9 @@ class SessionCipher:
     """
 
     def __init__(self, key_length: KeyLength, password: str, salt: bytes, session_id: bytes):
-        master_key = PBKDF2HMAC(
+        self._master_key = PBKDF2HMAC(
             algorithm=hashes.SHA256(), length=MASTER_KEY_BYTES, salt=salt, iterations=PBKDF2_ITERATIONS
         ).derive(password.encode())
-        self._master_key = master_key
         # With the key length in the label, a setup frame edited to downgrade it gives the two sides different keys.
         self._context = session_id + key_length.to_bytes(KEY_LENGTH_BYTES, BYTE_ORDER)
         self._make_algorithm = _ALGORITHM_BY_KEY_LENGTH[key_length]

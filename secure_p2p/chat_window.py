@@ -10,22 +10,20 @@ from tkinter import filedialog, messagebox
 from secure_p2p.audio import AudioError, VoiceRecorder, play_wav
 from secure_p2p.chat_log import CiphertextLog, PlaintextLog
 from secure_p2p.cipher import KeyLength
+from secure_p2p.discovery import MAX_PORT, parse_port
 from secure_p2p.peer import (
-    OTHER_ROLE,
     TCP_PORT,
     AttachmentReceived,
     CiphertextShown,
     Closed,
     Connected,
-    FrameTooLargeError,
     NotConnectedError,
     Peer,
     PeerEvent,
-    Role,
     StatusChanged,
     TextReceived,
 )
-from secure_p2p.protocol import Attachment
+from secure_p2p.protocol import Attachment, FrameTooLargeError, Role
 from secure_p2p.theme import (
     ACCENT_BLUE,
     ACCENT_RED,
@@ -59,7 +57,6 @@ PASSWORD_ENTRY_WIDTH = 16
 PASSWORD_MASK = "•"
 IP_ENTRY_WIDTH = 16
 PORT_ENTRY_WIDTH = 6
-MAX_PORT = 65535
 DISCOVERY_HINT = "(leave blank to find the server on your network)"
 NO_MEDIA_STAGED = "No file or voice clip selected."
 FILE_TYPES = [
@@ -142,6 +139,19 @@ class ChatWindow:
         entry.pack(side=tk.LEFT, padx=GAP)
         return entry
 
+    def _add_panel(self, parent: tk.Misc, title: str) -> tk.LabelFrame:
+        panel = tk.LabelFrame(
+            parent,
+            text=title,
+            font=BOLD_FONT,
+            padx=EDGE_PADDING,
+            pady=EDGE_PADDING,
+            bg=WINDOW_BACKGROUND,
+            fg=TEXT_COLOR,
+        )
+        panel.pack(fill=tk.X)
+        return panel
+
     def _add_radio(
         self, parent: tk.Misc, text: str, variable: tk.Variable, value, command: Callable[[], None] | None = None
     ) -> tk.Radiobutton:
@@ -173,16 +183,7 @@ class ChatWindow:
         self._plaintext_log = PlaintextLog(column, on_play=self._play_voice, on_download=self._save_attachment)
         self._plaintext_log.frame.pack(fill=tk.BOTH, expand=True, pady=(0, GAP))
 
-        message_box = tk.LabelFrame(
-            column,
-            text="Send Text Message:",
-            font=BOLD_FONT,
-            padx=EDGE_PADDING,
-            pady=EDGE_PADDING,
-            bg=WINDOW_BACKGROUND,
-            fg=TEXT_COLOR,
-        )
-        message_box.pack(fill=tk.X)
+        message_box = self._add_panel(column, "Send Text Message:")
         self._message_entry = tk.Text(
             message_box,
             font=ENTRY_FONT,
@@ -205,16 +206,7 @@ class ChatWindow:
         self._ciphertext_log = CiphertextLog(column)
         self._ciphertext_log.frame.pack(fill=tk.BOTH, expand=True, pady=(0, GAP))
 
-        media_panel = tk.LabelFrame(
-            column,
-            text="Staged Media & Voice",
-            font=BOLD_FONT,
-            padx=EDGE_PADDING,
-            pady=EDGE_PADDING,
-            bg=WINDOW_BACKGROUND,
-            fg=TEXT_COLOR,
-        )
-        media_panel.pack(fill=tk.X)
+        media_panel = self._add_panel(column, "Staged Media & Voice")
         status_area = tk.Frame(media_panel, bg=WINDOW_BACKGROUND, height=MEDIA_STATUS_HEIGHT)
         status_area.pack(fill=tk.X, expand=True, pady=(0, BOX_BOTTOM_GAP))
         status_area.pack_propagate(False)
@@ -264,8 +256,8 @@ class ChatWindow:
         if not password:
             messagebox.showerror("Missing Password", "Both people type the same password before connecting.")
             return
-        port = self._port_entry.get().strip()
-        if not port.isdigit() or not 0 < int(port) <= MAX_PORT:
+        port = parse_port(self._port_entry.get().strip())
+        if port is None:
             messagebox.showerror("Invalid Port", f"The port is a whole number from 1 to {MAX_PORT}.")
             return
         if self._peer is not None:
@@ -276,7 +268,7 @@ class ChatWindow:
             KeyLength(self._key_choice.get()),
             password,
             lambda event: self._call_on_ui(self._handle_peer_event, peer, event),
-            tcp_port=int(port),
+            tcp_port=port,
             server_ip=self._server_ip_entry.get().strip() or None if self._role is Role.CLIENT else None,
         )
         self._peer = peer
@@ -292,7 +284,7 @@ class ChatWindow:
     def _handle_peer_event(self, peer: Peer, event: PeerEvent) -> None:
         if peer is not self._peer:
             return  # A session the user already replaced is still winding down.
-        other_role = OTHER_ROLE[self._role]
+        other_role = self._role.other
         match event:
             case StatusChanged(text):
                 self._plaintext_log.add_status(text)
