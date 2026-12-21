@@ -55,7 +55,7 @@ flowchart LR
     F -->|PeerEvent via queue| G[ChatWindow._handle_peer_event]
 ```
 
-A frame is a 4-byte length followed by its payload. The first frame of a session is the server's `SessionSetup`, unencrypted. It holds a 16-byte salt, a 16-byte session ID and a 2-byte key length. Next, the client and then the server each send an encrypted hello. A side that can't open the other's hello closes the connection, so a wrong password fails before any chat. Every later payload is the IV, the ciphertext and a 32-byte HMAC-SHA256 tag. The tag also covers the sender's role and the frame's sequence number in its direction. Neither is sent, because each side counts frames itself. Before encryption, every message is one type byte followed by its body:
+A frame is a 4-byte length followed by its payload. The first frame of a session is the server's `SessionSetup`, unencrypted. It holds a 16-byte salt, a 16-byte session ID and a 2-byte key length. Next, the client and then the server each send an encrypted hello. A side that can't open the other's hello closes the connection, so a wrong password fails before any chat. Every later payload is the IV, the ciphertext and a 32-byte HMAC-SHA256 tag. The tag also covers the sender's role and the frame's sequence number in its direction. Neither is sent, because each side counts frames itself. The keys change every 24 frames in each direction. The key generation is the sequence number divided by 24, and HKDF mixes it into both keys, so the two directions never have to agree on when to rekey. Before encryption, every message is one type byte followed by its body:
 
 | Type | Body |
 | --- | --- |

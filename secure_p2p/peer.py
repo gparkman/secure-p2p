@@ -42,6 +42,7 @@ SOCKET_POLL_SECONDS = 1.0
 DISCOVERY_DATAGRAM_BYTES = 1024
 ADDRESS_ENCODING = "utf-8"
 SEQUENCE_BYTES = 8
+REKEY_EVERY_FRAMES = 24
 HELLO = b"secure-p2p hello"
 
 
@@ -220,14 +221,17 @@ class Peer:
             connection.sendall(frame_payload(self._seal(cipher, HELLO)))
 
     def _seal(self, cipher: SessionCipher, plaintext: bytes) -> bytes:
-        payload = cipher.encrypt(plaintext, _associated_data(self._role, self._sent_count))
+        sequence = self._sent_count
+        payload = cipher.encrypt(plaintext, _associated_data(self._role, sequence), sequence // REKEY_EVERY_FRAMES)
         if len(payload) > MAX_FRAME_BYTES:
             raise FrameTooLargeError(f"that is {len(payload)} bytes encrypted, over the {MAX_FRAME_BYTES} byte limit")
         self._sent_count += 1
         return payload
 
     def _open(self, cipher: SessionCipher, payload: bytes) -> bytes:
-        plaintext = cipher.decrypt(payload, _associated_data(OTHER_ROLE[self._role], self._received_count))
+        sequence = self._received_count
+        associated_data = _associated_data(OTHER_ROLE[self._role], sequence)
+        plaintext = cipher.decrypt(payload, associated_data, sequence // REKEY_EVERY_FRAMES)
         self._received_count += 1
         return plaintext
 

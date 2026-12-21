@@ -1,10 +1,12 @@
 import queue
 import socket
+import threading
 import unittest
 
 from secure_p2p.cipher import KeyLength, SessionCipher
 from secure_p2p.peer import (
     HELLO,
+    REKEY_EVERY_FRAMES,
     AttachmentReceived,
     CiphertextShown,
     Closed,
@@ -78,6 +80,24 @@ class PeerSessionTest(unittest.TestCase):
         received = self.wait_for(self.server_events, CiphertextShown).payload
         self.assertEqual(sent, received)
         self.assertNotIn(b"secret", sent)
+
+    def test_rekeys_while_both_sides_send_at_once(self):
+        count = 3 * REKEY_EVERY_FRAMES
+        senders = [
+            threading.Thread(target=lambda peer=peer: [peer.send_text(f"{index}") for index in range(count)])
+            for peer in (self.client, self.server)
+        ]
+        for sender in senders:
+            sender.start()
+        for sender in senders:
+            sender.join()
+        for events in (self.server_events, self.client_events):
+            bodies = []
+            while len(bodies) < count:
+                event = events.get(timeout=EVENT_TIMEOUT_SECONDS)
+                if isinstance(event, TextReceived):
+                    bodies.append(event.body)
+            self.assertEqual(bodies, [f"{index}" for index in range(count)])
 
     def test_file_and_voice_arrive_whole(self):
         photo = Attachment("photo.png", bytes(range(256)) * (CHUNK_SIZE // 64))
@@ -220,9 +240,9 @@ class ForgedFrameTest(unittest.TestCase):
         self.addCleanup(reader.close)
         setup = decode_setup(reader.read(int.from_bytes(reader.read(FRAME_LENGTH_BYTES), "big")))
         cipher = SessionCipher(KeyLength(setup.key_length), PASSWORD, setup.salt, setup.session_id)
-        client.sendall(frame_payload(cipher.encrypt(HELLO, _associated_data(Role.CLIENT, 0))))
+        client.sendall(frame_payload(cipher.encrypt(HELLO, _associated_data(Role.CLIENT, 0), 0)))
         server_hello = reader.read(int.from_bytes(reader.read(FRAME_LENGTH_BYTES), "big"))
-        self.assertEqual(cipher.decrypt(server_hello, _associated_data(Role.SERVER, 0)), HELLO)
+        self.assertEqual(cipher.decrypt(server_hello, _associated_data(Role.SERVER, 0), 0), HELLO)
         return events, client, cipher
 
     def drain_until_closed(self, events):
@@ -233,15 +253,25 @@ class ForgedFrameTest(unittest.TestCase):
 
     def test_a_replayed_frame_closes_the_connection(self):
         events, client, cipher = self.connect_raw_client()
-        frame = frame_payload(cipher.encrypt(encode_message(Text("once")), _associated_data(Role.CLIENT, 1)))
+        frame = frame_payload(cipher.encrypt(encode_message(Text("once")), _associated_data(Role.CLIENT, 1), 0))
         client.sendall(frame + frame)
         seen = self.drain_until_closed(events)
         self.assertEqual([event for event in seen if isinstance(event, TextReceived)], [TextReceived("once")])
         self.assertIn(StatusChanged("[!] Disconnected. Error: frame failed its integrity check"), seen)
 
+    def test_frame_24_uses_the_next_key(self):
+        events, client, cipher = self.connect_raw_client()
+        for sequence in range(1, REKEY_EVERY_FRAMES + 1):
+            payload = encode_message(Text(f"{sequence}"))
+            generation = int(sequence == REKEY_EVERY_FRAMES)
+            client.sendall(frame_payload(cipher.encrypt(payload, _associated_data(Role.CLIENT, sequence), generation)))
+        client.shutdown(socket.SHUT_WR)
+        bodies = [event.body for event in self.drain_until_closed(events) if isinstance(event, TextReceived)]
+        self.assertEqual(bodies, [f"{sequence}" for sequence in range(1, REKEY_EVERY_FRAMES + 1)])
+
     def test_a_reflected_frame_closes_the_connection(self):
         events, client, cipher = self.connect_raw_client()
-        client.sendall(frame_payload(cipher.encrypt(encode_message(Text("echo")), _associated_data(Role.SERVER, 1))))
+        client.sendall(frame_payload(cipher.encrypt(encode_message(Text("echo")), _associated_data(Role.SERVER, 1), 0)))
         seen = self.drain_until_closed(events)
         self.assertNotIn(TextReceived("echo"), seen)
 

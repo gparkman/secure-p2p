@@ -3,7 +3,7 @@ from dataclasses import dataclass
 from enum import IntEnum
 
 CHUNK_SIZE = 64 * 1024
-# Room for one chunk plus its type byte, IV and padding. Anything bigger comes from a broken or hostile peer.
+# Room for one chunk plus its type byte, IV, padding and tag. Anything bigger comes from a broken or hostile peer.
 MAX_FRAME_BYTES = 2 * CHUNK_SIZE
 VOICE_FILE_NAME = "voice_message.wav"
 FRAME_LENGTH_BYTES = 4
