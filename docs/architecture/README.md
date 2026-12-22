@@ -23,6 +23,7 @@ docs/         # architecture and coding standards
 | add a peer event the window shows | `peer.py`, then `ChatWindow._handle_peer_event` |
 | change a cipher or the key derivation | `cipher.py`, then `tests/test_cipher.py` |
 | change the handshake or the rekey interval | `channel.py`, then `tests/test_peer.py` |
+| change a time limit | constants at the top of `peer.py` |
 | change a port | `TCP_PORT` in `peer.py`, `DISCOVERY_PORT` in `discovery.py` |
 | add a control | `chat_window.py` |
 | change how a log row looks | `chat_log.py` |
@@ -41,7 +42,8 @@ docs/         # architecture and coding standards
 ## how it runs
 
 - **Tk thread.** runs every widget update. `ChatWindow._run_ui_calls` drains a queue every 50 ms. other threads reach the window only through `ChatWindow._call_on_ui`.
-- **peer thread.** one per session. it connects, runs the handshake, then reads frames until the connection ends. a waiting server also sends `ip:port` over UDP once a second here. the client ignores any datagram that isn't a valid IP address and port, because any machine on the network can send to the discovery port. a client given a server IP skips discovery.
+- **peer thread.** one per session. it connects, runs the handshake, then reads frames until the connection ends. a server gives each client 5 seconds to finish the handshake, turns away one that fails, pauses a second and waits for the next. a waiting server also sends `ip:port` over UDP once a second here. the client ignores any datagram that isn't a valid IP address and port, because any machine on the network can send to the discovery port. a client given a server IP skips discovery.
+- **heartbeat thread.** one per connected session. it sends a heartbeat every 5 seconds, so 15 seconds of silence means the connection is lost.
 - **send threads.** **Send Staged** sends on a short-lived thread so a large file doesn't freeze the window. a lock in the channel keeps frames from interleaving and guards the sent-frame count, and one in the peer lets only one attachment send at a time.
 - **audio.** `sounddevice` calls `VoiceRecorder` from its own thread. playback runs on a short-lived thread.
 
@@ -62,7 +64,7 @@ flowchart LR
 a frame is a 4-byte length followed by its payload. a length over 128 KiB closes the connection, and a send that would exceed it raises `FrameTooLargeError` without sending.
 
 1. **setup.** the server's first frame is a `SessionSetup`, unencrypted: a 16-byte salt, a 16-byte session id and a 2-byte key length.
-2. **hello.** the client and then the server each send an encrypted `secure-p2p hello`. a side that can't open the other's hello closes the connection, so a wrong password fails before any chat.
+2. **hello.** the client and then the server each send an encrypted `secure-p2p hello`. a side that can't open the other's hello closes the connection, so a wrong password fails before any chat. the server then waits for another client.
 3. **messages.** every later payload is the IV, the CBC ciphertext and a 32-byte HMAC-SHA256 tag.
 
 the tag also covers the sender's role and the frame's sequence number in its direction. neither is sent, because each side counts frames itself, so a replayed or reflected frame fails its tag. the hello is frame 0 in each direction. the key generation is the sequence number divided by 24, and HKDF mixes it, the session id and the key length into both keys, so each direction rekeys every 24 frames without any message to agree on it.
@@ -75,6 +77,7 @@ before encryption, every message is one type byte followed by its body:
 | 1, file header | 1 byte that is 1 for a voice clip, a 2-byte name length, the UTF-8 name, an 8-byte size |
 | 2, chunk | up to 64 KiB of the file or clip |
 | 3, disconnect | nothing |
+| 4, heartbeat | nothing |
 
 all integers are big-endian, and `tests/test_protocol.py` pins the layouts. text and file headers show their hex payload in the ciphertext log. chunks don't.
 
@@ -90,7 +93,7 @@ nothing. messages and received files live in memory until the window closes. **D
 
 ## how the tests are organized
 
-the tests use `unittest`, in files named after the module they test. `tests/test_peer.py` starts real servers and clients on spare ports, so it covers the channel, discovery, typed addresses and TCP too. a hand-made client there sends oversized, replayed and reflected frames. the window, microphone and speakers have no automated tests. commands are in [test](../../README.md#test).
+the tests use `unittest`, in files named after the module they test. `tests/test_peer.py` starts real servers and clients on spare ports, so it covers the channel, discovery, typed addresses and TCP too. a hand-made client there sends oversized, replayed and reflected frames, stalls the handshake and goes silent. the window, microphone and speakers have no automated tests. commands are in [test](../../README.md#test).
 
 ## words this project uses
 
@@ -98,6 +101,7 @@ the tests use `unittest`, in files named after the module they test. `tests/test
 - channel: one TCP connection with its cipher and frame counts, open once both sides prove the password.
 - discovery: the server's UDP broadcast of its address and port.
 - frame: a 4-byte length followed by its payload.
+- heartbeat: an empty message that shows the sender is still there.
 - key generation: a frame's sequence number divided by 24. each generation has its own keys.
 - key length: 56 for TripleDES or 128 for AES. the server picks it, and the client follows.
 - salt: 16 random bytes the server sends first, so the same password gives a new master key each session.
