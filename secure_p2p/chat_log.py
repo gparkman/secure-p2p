@@ -129,6 +129,8 @@ class PlaintextLog:
         ).pack(side=tk.LEFT)
         with _open_for_append(self._text) as text:
             text.insert(tk.END, speaker, role.value)
+            if attachment.caption:
+                text.insert(tk.END, attachment.caption + "\n", PLAIN_TAG)
             text.window_create(tk.END, window=row)
             text.insert(tk.END, "\n")
 

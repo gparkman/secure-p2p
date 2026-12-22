@@ -31,6 +31,10 @@ class WireLayoutTest(unittest.TestCase):
         expected = b"\x01" + b"\x00" + b"\x00\x07" + b"cat.png" + (1234).to_bytes(8, "big")
         self.assertEqual(encode_message(TransferStart("cat.png", 1234, is_voice=False)), expected)
 
+    def test_caption_follows_the_file_size(self):
+        expected = b"\x01" + b"\x00" + b"\x00\x07" + b"cat.png" + (5).to_bytes(8, "big") + "olé".encode()
+        self.assertEqual(encode_message(TransferStart("cat.png", 5, is_voice=False, caption="olé")), expected)
+
     def test_voice_header(self):
         expected = b"\x01" + b"\x01" + b"\x00\x11" + b"voice_message.wav" + (99).to_bytes(8, "big")
         self.assertEqual(encode_message(TransferStart("voice_message.wav", 99, is_voice=True)), expected)
@@ -51,6 +55,8 @@ class DecodeTest(unittest.TestCase):
             Text(""),
             TransferStart("report final.pdf", 70_000, is_voice=False),
             TransferStart("voice_message.wav", 12, is_voice=True),
+            TransferStart("cat.png", 5, is_voice=False, caption="look\nat this ✓"),
+            TransferStart("voice_message.wav", 12, is_voice=True, caption="listen"),
             Chunk(b"\x00\xff" * 10),
             Disconnect(),
             Heartbeat(),

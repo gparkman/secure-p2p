@@ -4,6 +4,7 @@ import queue
 import threading
 import tkinter as tk
 from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 from tkinter import filedialog, messagebox
 
@@ -23,7 +24,7 @@ from secure_p2p.peer import (
     StatusChanged,
     TextReceived,
 )
-from secure_p2p.protocol import Attachment, FrameTooLargeError, Role
+from secure_p2p.protocol import CHUNK_SIZE, TEXT_ENCODING, Attachment, FrameTooLargeError, Role
 from secure_p2p.theme import (
     ACCENT_BLUE,
     ACCENT_RED,
@@ -49,10 +50,8 @@ WIDE_GAP = 15
 MESSAGE_BOX_HEIGHT_LINES = 4
 BUTTON_GAP = 2
 BOX_BOTTOM_GAP = 8
-CLEAR_BUTTON_WIDTH = 6
+BUTTON_WIDTH = 8
 WIDE_BUTTON_WIDTH = 10
-BROWSE_BUTTON_WIDTH = 8
-MEDIA_STATUS_HEIGHT = 115
 PASSWORD_ENTRY_WIDTH = 16
 PASSWORD_MASK = "•"
 IP_ENTRY_WIDTH = 16
@@ -184,7 +183,7 @@ class ChatWindow:
         self._plaintext_log = PlaintextLog(column, on_play=self._play_voice, on_download=self._save_attachment)
         self._plaintext_log.frame.pack(fill=tk.BOTH, expand=True, pady=(0, GAP))
 
-        message_box = self._add_panel(column, "Send Text Message:")
+        message_box = self._add_panel(column, "Send Message:")
         self._message_entry = tk.Text(
             message_box,
             font=ENTRY_FONT,
@@ -197,48 +196,29 @@ class ChatWindow:
         )
         self._message_entry.pack(fill=tk.X, expand=True, pady=(0, BOX_BOTTOM_GAP))
         self._message_entry.bind("<Return>", self._on_return_key)
-        make_button(message_box, "Send Text", self._send_text, color=ACCENT_BLUE, font=BOLD_FONT, height=1).pack(
-            anchor=tk.E
+        buttons = tk.Frame(message_box, bg=WINDOW_BACKGROUND)
+        buttons.pack(fill=tk.X)
+        self._record_button = make_button(
+            buttons, "Record Voice", self._toggle_recording, color=ACCENT_RED, font=BOLD_FONT, width=WIDE_BUTTON_WIDTH
         )
+        self._record_button.pack(side=tk.LEFT, padx=BUTTON_GAP)
+        make_button(buttons, "Browse...", self._browse_for_file, width=BUTTON_WIDTH).pack(side=tk.LEFT, padx=BUTTON_GAP)
+        make_button(buttons, "Send", self._send_message, color=ACCENT_BLUE, font=BOLD_FONT, width=BUTTON_WIDTH).pack(
+            side=tk.RIGHT, padx=BUTTON_GAP
+        )
+        self._clear_button = make_button(buttons, "Clear", self._clear_staged, state=tk.DISABLED, width=BUTTON_WIDTH)
+        self._clear_button.pack(side=tk.RIGHT, padx=BUTTON_GAP)
+        # Packed last, so a long file name is cut off instead of pushing the buttons out.
+        self._media_status = tk.Label(
+            buttons, text=NO_MEDIA_STAGED, fg=MUTED_TEXT_COLOR, anchor="w", font=FONT, bg=WINDOW_BACKGROUND
+        )
+        self._media_status.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=GAP)
 
     def _build_right_column(self, parent: tk.Misc) -> None:
         column = tk.Frame(parent, bg=WINDOW_BACKGROUND)
         column.pack(side=tk.RIGHT, fill=tk.BOTH, expand=True, padx=(GAP, 0))
         self._ciphertext_log = CiphertextLog(column)
         self._ciphertext_log.frame.pack(fill=tk.BOTH, expand=True, pady=(0, GAP))
-
-        media_panel = self._add_panel(column, "Staged Media & Voice")
-        status_area = tk.Frame(media_panel, bg=WINDOW_BACKGROUND, height=MEDIA_STATUS_HEIGHT)
-        status_area.pack(fill=tk.X, expand=True, pady=(0, BOX_BOTTOM_GAP))
-        status_area.pack_propagate(False)
-        self._media_status = tk.Label(
-            status_area, text=NO_MEDIA_STAGED, fg=MUTED_TEXT_COLOR, anchor="w", font=FONT, bg=WINDOW_BACKGROUND
-        )
-        self._media_status.pack(fill=tk.X, pady=(BUTTON_GAP, 0))
-
-        buttons = tk.Frame(media_panel, bg=WINDOW_BACKGROUND)
-        buttons.pack(fill=tk.X)
-        self._clear_button = make_button(
-            buttons, "Clear", self._clear_staged, state=tk.DISABLED, width=CLEAR_BUTTON_WIDTH
-        )
-        self._clear_button.pack(side=tk.RIGHT, padx=BUTTON_GAP)
-        self._send_staged_button = make_button(
-            buttons,
-            "Send Staged",
-            self._send_staged,
-            color=ACCENT_BLUE,
-            font=BOLD_FONT,
-            state=tk.DISABLED,
-            width=WIDE_BUTTON_WIDTH,
-        )
-        self._send_staged_button.pack(side=tk.RIGHT, padx=BUTTON_GAP)
-        make_button(buttons, "Browse...", self._browse_for_file, width=BROWSE_BUTTON_WIDTH).pack(
-            side=tk.RIGHT, padx=BUTTON_GAP
-        )
-        self._record_button = make_button(
-            buttons, "Record Voice", self._toggle_recording, color=ACCENT_RED, font=BOLD_FONT, width=WIDE_BUTTON_WIDTH
-        )
-        self._record_button.pack(side=tk.LEFT, padx=BUTTON_GAP)
 
     def _call_on_ui(self, function: Callable, *arguments) -> None:
         self._ui_calls.put((function, arguments))
@@ -309,26 +289,39 @@ class ChatWindow:
     def _on_return_key(self, event: tk.Event) -> str | None:
         if event.state & SHIFT_KEY_MASK:
             return None  # Shift+Return adds a new line.
-        self._send_text()
+        self._send_message()
         return "break"
 
-    def _send_text(self) -> None:
+    def _send_message(self) -> None:
         body = self._message_entry.get("1.0", tk.END).strip()
-        if not body:
+        if not body and self._staged is None:
             return
         peer = self._require_connected_peer()
         if peer is None:
             return
+        is_sent = self._send_text(peer, body) if self._staged is None else self._send_staged(peer, self._staged, body)
+        if is_sent:
+            self._message_entry.delete("1.0", tk.END)
+
+    def _send_text(self, peer: Peer, body: str) -> bool:
         try:
             peer.send_text(body)
         except FrameTooLargeError as error:
             messagebox.showerror("Message Too Long", f"Split it into shorter messages: {error}")
-            return
+            return False
         except (OSError, NotConnectedError) as error:
             messagebox.showerror("Transmission Error", str(error))
-            return
+            return False
         self._plaintext_log.add_message("You: ", body, self._role)
-        self._message_entry.delete("1.0", tk.END)
+        return True
+
+    def _send_staged(self, peer: Peer, staged: StagedMedia, caption: str) -> bool:
+        if len(caption.encode(TEXT_ENCODING)) > CHUNK_SIZE:
+            messagebox.showerror("Message Too Long", f"Text sent with a file can be up to {CHUNK_SIZE} bytes.")
+            return False
+        self._clear_staged()
+        threading.Thread(target=self._send_in_background, args=(peer, staged, caption, self._role), daemon=True).start()
+        return True
 
     def _browse_for_file(self) -> None:
         chosen = filedialog.askopenfilename(filetypes=FILE_TYPES)
@@ -362,33 +355,31 @@ class ChatWindow:
                 self._media_status.config(text=NO_MEDIA_STAGED, fg=MUTED_TEXT_COLOR)
             case Path():
                 self._media_status.config(
-                    text=f"Staged File: {staged.name} ({staged.stat().st_size} bytes)", fg=TEXT_COLOR
+                    text=f"Attached: {staged.name} ({staged.stat().st_size} bytes)", fg=TEXT_COLOR
                 )
             case Attachment():
-                self._media_status.config(text=f"Staged Voice Recording ({len(staged.content)} bytes)", fg=TEXT_COLOR)
-        button_state = tk.DISABLED if staged is None else tk.NORMAL
-        self._send_staged_button.config(state=button_state)
-        self._clear_button.config(state=button_state)
+                self._media_status.config(
+                    text=f"Attached: voice recording ({len(staged.content)} bytes)", fg=TEXT_COLOR
+                )
+        self._clear_button.config(state=tk.DISABLED if staged is None else tk.NORMAL)
+        self._message_entry.focus_set()  # So Return sends it.
 
-    def _send_staged(self) -> None:
-        peer = self._require_connected_peer()
-        if peer is None or self._staged is None:
-            return
-        staged, role = self._staged, self._role
-        self._clear_staged()
-        threading.Thread(target=self._send_in_background, args=(peer, staged, role), daemon=True).start()
-
-    def _send_in_background(self, peer: Peer, staged: StagedMedia, role: Role) -> None:
+    def _send_in_background(self, peer: Peer, staged: StagedMedia, caption: str, role: Role) -> None:
         try:
             attachment = staged if isinstance(staged, Attachment) else Attachment(staged.name, staged.read_bytes())
         except OSError as error:
-            self._call_on_ui(messagebox.showerror, "File Error", str(error))
+            self._call_on_ui(self._report_unreadable_file, error, caption)
             return
+        attachment = replace(attachment, caption=caption)
         self._call_on_ui(self._plaintext_log.add_attachment, "You: ", attachment, role)
         try:
             peer.send_attachment(attachment)
         except (OSError, NotConnectedError) as error:
             self._call_on_ui(self._report_send_failure, peer, error)
+
+    def _report_unreadable_file(self, error: OSError, caption: str) -> None:
+        self._message_entry.insert("1.0", caption)  # It wasn't sent, so it goes back in the box.
+        messagebox.showerror("File Error", str(error))
 
     def _report_send_failure(self, peer: Peer, error: Exception) -> None:
         if peer is self._peer and peer.is_connected:
