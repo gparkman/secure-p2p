@@ -113,7 +113,7 @@ class PeerSessionTest(unittest.TestCase):
             self.assertEqual(bodies, [f"{index}" for index in range(count)])
 
     def test_file_and_voice_arrive_whole(self):
-        photo = Attachment("photo.png", bytes(range(256)) * (CHUNK_SIZE // 64))
+        photo = Attachment("photo.png", bytes(range(256)) * (CHUNK_SIZE // 64), caption="look at this ✓")
         voice = Attachment.voice(b"RIFF" + bytes(1000))
         self.server.send_attachment(photo)
         self.server.send_attachment(voice)

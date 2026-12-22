@@ -44,7 +44,7 @@ docs/         # architecture and coding standards
 - **Tk thread.** runs every widget update. `ChatWindow._run_ui_calls` drains a queue every 50 ms. other threads reach the window only through `ChatWindow._call_on_ui`.
 - **peer thread.** one per session. it connects, runs the handshake, then reads frames until the connection ends. a server gives each client 5 seconds to finish the handshake, turns away one that fails, pauses a second and waits for the next. a waiting server also sends `ip:port` over UDP once a second here. the client ignores any datagram that isn't a valid IP address and port, because any machine on the network can send to the discovery port. a client given a server IP skips discovery.
 - **heartbeat thread.** one per connected session. it sends a heartbeat every 5 seconds, so 15 seconds of silence means the connection is lost.
-- **send threads.** **Send Staged** sends on a short-lived thread so a large file doesn't freeze the window. a lock in the channel keeps frames from interleaving and guards the sent-frame count, and one in the peer lets only one attachment send at a time.
+- **send threads.** an attachment is sent on a short-lived thread, so a large file doesn't freeze the window. a lock in the channel keeps frames from interleaving and guards the sent-frame count, and one in the peer lets only one attachment send at a time.
 - **audio.** `sounddevice` calls `VoiceRecorder` from its own thread. playback runs on a short-lived thread.
 
 ## how data moves through it
@@ -74,7 +74,7 @@ before encryption, every message is one type byte followed by its body:
 | type | body |
 | --- | --- |
 | 0, text | UTF-8 text |
-| 1, file header | 1 byte that is 1 for a voice clip, a 2-byte name length, the UTF-8 name, an 8-byte size |
+| 1, file header | 1 byte that is 1 for a voice clip, a 2-byte name length, the UTF-8 name, an 8-byte size, then the UTF-8 text sent with it, if any |
 | 2, chunk | up to 64 KiB of the file or clip |
 | 3, disconnect | nothing |
 | 4, heartbeat | nothing |
@@ -97,7 +97,8 @@ the tests use `unittest`, in files named after the module they test. `tests/test
 
 ## words this project uses
 
-- attachment: a file or voice clip with its name and bytes.
+- attachment: a file or voice clip with its name, its bytes and the caption sent with it.
+- caption: the text typed in the same message as an attachment. it can be empty.
 - channel: one TCP connection with its cipher and frame counts, open once both sides prove the password.
 - discovery: the server's UDP broadcast of its address and port.
 - frame: a 4-byte length followed by its payload.
@@ -107,4 +108,4 @@ the tests use `unittest`, in files named after the module they test. `tests/test
 - salt: 16 random bytes the server sends first, so the same password gives a new master key each session.
 - sequence number: a frame's position in its direction, counted from 0 by both sides and never sent.
 - session id: 16 random bytes the server sends with the salt. HKDF mixes it into every key.
-- staged media: the file or voice clip waiting for **Send Staged**.
+- staged media: the file or voice clip in the message box, waiting to be sent.

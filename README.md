@@ -10,6 +10,7 @@ a two-person encrypted chat app written in Python with Tkinter. it sends text, f
 - a new key every 24 frames in each direction
 - a connection that goes silent for 15 seconds is reported and closed
 - the server announces itself on the local network, or the client types an IP and port
+- a message can carry text, a file or voice clip, or both together
 - 256-bit AES, with 128-bit AES and 56-bit TripleDES as options
 - text, any file, image thumbnails and recorded voice clips with play and download buttons
 - a ciphertext log that shows the hex of each text message and file header
@@ -49,8 +50,8 @@ python -m secure_p2p
 
 1. in the first window, choose **Server User** and a key length, type a password, then press **Start Server / Connect**.
 2. in the second window, choose **Client User** and type the same password. leave **Server IP** blank to find the server on the local network, or type the server's IP and port. then press **Start Server / Connect**.
-3. type a message and press Return. Shift+Return adds a new line.
-4. press **Browse...** to stage a file, or **Record Voice** to record until you press it again, then press **Send Staged**.
+3. type a message and press Return or **Send**. Shift+Return adds a new line.
+4. press **Browse...** to attach a file, or **Record Voice** to record until you press it again. Return sends the attachment with whatever you typed, and **Clear** takes it off.
 5. press **Disconnect** to end the chat. the other side's log says so.
 
 ## protocol overview
@@ -85,7 +86,7 @@ the byte layouts are in [architecture](docs/architecture/README.md).
 - **a "Server error" naming the address or port.** another program holds the port. type a different port on both sides.
 - **a firewall prompt.** allow Python to accept incoming connections on the server.
 - **"Audio Error".** allow microphone access, or check that a microphone is plugged in.
-- **"Message Too Long".** a text over about 128 KiB doesn't fit in one frame. split it or send it as a file.
+- **"Message Too Long".** a text over about 128 KiB doesn't fit in one frame. split it or send it as a file. text sent with a file can be up to 64 KiB.
 
 ## test
 

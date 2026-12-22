@@ -40,6 +40,7 @@ class Attachment:
     name: str
     content: bytes
     is_voice: bool = False
+    caption: str = ""
 
     @classmethod
     def voice(cls, wav_bytes: bytes) -> "Attachment":
@@ -56,6 +57,7 @@ class TransferStart:
     name: str
     size: int
     is_voice: bool
+    caption: str = ""
 
 
 @dataclass(frozen=True)
@@ -93,13 +95,14 @@ def encode_message(message: Message) -> bytes:
     match message:
         case Text(body):
             return bytes([MessageType.TEXT]) + body.encode(TEXT_ENCODING)
-        case TransferStart(name, size, is_voice):
+        case TransferStart(name, size, is_voice, caption):
             name_bytes = name.encode(TEXT_ENCODING)
             return (
                 bytes([MessageType.FILE_HEADER, is_voice])
                 + len(name_bytes).to_bytes(NAME_LENGTH_BYTES, BYTE_ORDER)
                 + name_bytes
                 + size.to_bytes(SIZE_BYTES, BYTE_ORDER)
+                + caption.encode(TEXT_ENCODING)
             )
         case Chunk(content):
             return bytes([MessageType.CHUNK]) + content
@@ -125,10 +128,12 @@ def decode_message(plaintext: bytes) -> Message:
             if len(body) < name_start:
                 raise MalformedMessageError("file header too short")
             name_end = name_start + int.from_bytes(body[IS_VOICE_BYTES:name_start], BYTE_ORDER)
-            size = int.from_bytes(body[name_end : name_end + SIZE_BYTES], BYTE_ORDER)
+            size_end = name_end + SIZE_BYTES
+            size = int.from_bytes(body[name_end:size_end], BYTE_ORDER)
+            caption = body[size_end:].decode(TEXT_ENCODING)
             if body[0]:
-                return TransferStart(VOICE_FILE_NAME, size, is_voice=True)
-            return TransferStart(body[name_start:name_end].decode(TEXT_ENCODING), size, is_voice=False)
+                return TransferStart(VOICE_FILE_NAME, size, is_voice=True, caption=caption)
+            return TransferStart(body[name_start:name_end].decode(TEXT_ENCODING), size, is_voice=False, caption=caption)
         case MessageType.CHUNK:
             return Chunk(body)
         case MessageType.DISCONNECT:
@@ -138,7 +143,7 @@ def decode_message(plaintext: bytes) -> Message:
 
 
 def split_attachment(attachment: Attachment) -> Iterator[Message]:
-    yield TransferStart(attachment.name, len(attachment.content), attachment.is_voice)
+    yield TransferStart(attachment.name, len(attachment.content), attachment.is_voice, attachment.caption)
     for offset in range(0, len(attachment.content), CHUNK_SIZE):
         yield Chunk(attachment.content[offset : offset + CHUNK_SIZE])
 
@@ -162,7 +167,8 @@ class AttachmentAssembler:
     def _finish_if_complete(self) -> Attachment | None:
         if len(self._received) < self._transfer.size:
             return None
-        attachment = Attachment(self._transfer.name, bytes(self._received), self._transfer.is_voice)
+        header = self._transfer
+        attachment = Attachment(header.name, bytes(self._received), header.is_voice, header.caption)
         self._transfer = None
         self._received = bytearray()
         return attachment
