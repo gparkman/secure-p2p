@@ -5,8 +5,9 @@ from secure_p2p.chat_window import ChatWindow
 
 def main() -> None:
     root = tk.Tk()
-    ChatWindow(root)
+    window = ChatWindow(root)
     root.mainloop()
+    window.stop_audio()
 
 
 if __name__ == "__main__":

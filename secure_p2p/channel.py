@@ -48,7 +48,7 @@ class SecureChannel:
         else:
             payload = _read_frame(connection, deadline)
             if payload is None:
-                raise ConnectionError("the server closed before sending its setup")
+                raise ConnectionError("The host hung up.")
             setup = decode_setup(payload)
         agreed = KeyLength(setup.key_length)
         return cls(connection, role, agreed, SessionCipher(agreed, password, setup.salt, setup.session_id))
@@ -59,13 +59,13 @@ class SecureChannel:
             self.send(HELLO)
         payload = _read_frame(self._connection, deadline)
         if payload is None:
-            raise ConnectionError("the other side hung up, so the passwords probably don't match")
+            raise ConnectionError("The password is probably wrong.")
         try:
             is_hello = self._open(payload) == HELLO
         except ValueError:
             is_hello = False
         if not is_hello:
-            raise ValueError("the other side typed a different password")
+            raise ValueError("They typed a different password.")
         if self._role is Role.SERVER:
             self.send(HELLO)
 
@@ -117,7 +117,7 @@ def _read_frame(connection: socket.socket, deadline: float | None = None) -> byt
         return None
     size = int.from_bytes(header, BYTE_ORDER)
     if size > MAX_FRAME_BYTES:
-        raise ValueError(f"frame of {size} bytes is over the {MAX_FRAME_BYTES} byte limit")
+        raise ValueError(f"A frame of {size} bytes is over the {MAX_FRAME_BYTES} byte limit.")
     return _read_exactly(connection, size, deadline)
 
 

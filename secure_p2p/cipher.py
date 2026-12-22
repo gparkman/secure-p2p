@@ -71,7 +71,7 @@ class SessionCipher:
         try:
             _tag(mac_key, associated_data, sealed).verify(tag)
         except InvalidSignature as error:
-            raise ValueError("frame failed its integrity check") from error
+            raise ValueError("A message failed its integrity check.") from error
         iv, ciphertext = sealed[: self._iv_bytes], sealed[self._iv_bytes :]
         decryptor = Cipher(algorithm, modes.CBC(iv)).decryptor()
         padded = decryptor.update(ciphertext) + decryptor.finalize()

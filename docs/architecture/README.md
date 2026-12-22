@@ -1,6 +1,6 @@
 # architecture
 
-Secure-P2P is a Tkinter app that lets two people chat and swap files and voice clips over an encrypted, authenticated TCP connection. the window shows each message's ciphertext next to its plaintext.
+Secure-P2P is a Tkinter app that lets two people chat and swap files and voice clips over an encrypted, authenticated TCP connection. the chat shows each message's ciphertext under it.
 
 ## where the code lives
 
@@ -13,7 +13,7 @@ docs/         # architecture and coding standards
 - each layer imports only the ones before it: `protocol.py`, `cipher.py`, `channel.py`, `peer.py`, then the window. `discovery.py` stands alone, and `peer.py` and the window use it.
 - none of those but the window import Tkinter, so tests run them without one.
 - `protocol.py` is pure. it turns messages into bytes and back.
-- only `chat_window.py`, `chat_log.py` and `theme.py` touch widgets, and only from the Tk thread.
+- only `chat_window.py`, `chat_log.py`, `message_box.py` and `theme.py` touch widgets, and only from the Tk thread. `icons.py` only draws images.
 
 ## where to make common changes
 
@@ -25,27 +25,31 @@ docs/         # architecture and coding standards
 | change the handshake or the rekey interval | `channel.py`, then `tests/test_peer.py` |
 | change a time limit | constants at the top of `peer.py` |
 | change a port | `TCP_PORT` in `peer.py`, `DISCOVERY_PORT` in `discovery.py` |
-| add a control | `chat_window.py` |
-| change how a log row looks | `chat_log.py` |
-| change a colour or font | `theme.py` |
+| change the top row | `chat_window.py` |
+| change the message box | `message_box.py` |
+| change how a message looks | `chat_log.py` |
+| change a colour, font, button or box | `theme.py` |
+| change an icon | `icons.py` |
 
 ## the main parts
 
 1. `main()` in `__main__.py` creates the Tk root and a `ChatWindow`.
-2. `ChatWindow` builds the window. **Start Server / Connect** makes a `Peer` with the chosen role, key length, password, port and, for a client, an optional server IP.
+2. `ChatWindow` builds the window. **Host** makes a server `Peer` and **Connect** makes a client one, with the chosen key length, password, port and, for a client, an optional server IP.
 3. `Peer` runs the session. it accepts or makes the TCP connection, opens a `SecureChannel` on it, and reports `PeerEvent` values. `discovery.py` finds the server when no IP was typed.
 4. `SecureChannel` owns everything that must agree about one connection: the socket, the cipher and the frame count in each direction. it sends or reads the setup frame and runs the hello exchange. the counts give each frame its sequence number and key generation.
 5. `SessionCipher` turns the password and salt into a master key with PBKDF2, derives each generation's encryption and MAC keys with HKDF, encrypts with CBC and a fresh IV, and tags with HMAC-SHA256.
 6. `protocol.py` encodes each `Message` and the `SessionSetup`, splits an `Attachment` into a header and 64 KiB chunks, and `AttachmentAssembler` rebuilds it.
-7. `PlaintextLog` and `CiphertextLog` in `chat_log.py` show the conversation. `VoiceRecorder` and `play_wav` in `audio.py` record and play voice clips.
+7. `ChatLog` shows the conversation, and `MessageBox` holds the text and attachment being written. `Theme` styles them with images it draws, because macOS ignores the colours of its own buttons. on Windows it also scales the window itself, so text stays sharp.
+8. `VoiceRecorder` and `VoicePlayer` in `audio.py` record and play voice clips. each one runs `audio_process.py` as its own process and kills it to stop, because stopping a stream can freeze a macOS app for good.
 
 ## how it runs
 
-- **Tk thread.** runs every widget update. `ChatWindow._run_ui_calls` drains a queue every 50 ms. other threads reach the window only through `ChatWindow._call_on_ui`.
+- **Tk thread.** runs every widget update. `ChatWindow._run_ui_calls` drains a queue every 50 ms, and pauses to redraw when many messages arrive at once. other threads reach the window only through `ChatWindow._call_on_ui`.
 - **peer thread.** one per session. it connects, runs the handshake, then reads frames until the connection ends. a server gives each client 5 seconds to finish the handshake, turns away one that fails, pauses a second and waits for the next. a waiting server also sends `ip:port` over UDP once a second here. the client ignores any datagram that isn't a valid IP address and port, because any machine on the network can send to the discovery port. a client given a server IP skips discovery.
+- **goodbye.** a side that disconnects sends a goodbye, stops sending, and reads for up to 2 more seconds until the other side hangs up. closing at once could destroy the last messages.
 - **heartbeat thread.** one per connected session. it sends a heartbeat every 5 seconds, so 15 seconds of silence means the connection is lost.
-- **send threads.** an attachment is sent on a short-lived thread, so a large file doesn't freeze the window. a lock in the channel keeps frames from interleaving and guards the sent-frame count, and one in the peer lets only one attachment send at a time.
-- **audio.** `sounddevice` calls `VoiceRecorder` from its own thread. playback runs on a short-lived thread.
+- **send threads.** one thread sends texts and the goodbye in the order they were typed, and each attachment gets a short-lived thread, so a slow connection doesn't freeze the window. a text that fails goes back in the message box, and the chat names an attachment that wasn't sent. a lock in the channel keeps frames from interleaving and guards the sent-frame count, and one in the peer lets only one attachment send at a time.
+- **audio.** each recording and each clip runs in its own process. a recording sends its sound back through a pipe, which a short-lived thread reads. a new clip stops the one playing.
 
 ## how data moves through it
 
@@ -79,17 +83,17 @@ before encryption, every message is one type byte followed by its body:
 | 3, disconnect | nothing |
 | 4, heartbeat | nothing |
 
-all integers are big-endian, and `tests/test_protocol.py` pins the layouts. text and file headers show their hex payload in the ciphertext log. chunks don't.
+all integers are big-endian, and `tests/test_protocol.py` pins the layouts. the chat shows the hex payload of text and file headers. chunks don't show, because they would flood it.
 
 ## what it stores
 
-nothing. messages and received files live in memory until the window closes. **Download** writes a file only where the user picks.
+nothing. messages and received files live in memory until the window closes. the download button writes a file to the Downloads folder, without replacing one that is there. `downloads.py` cleans the name first, because the other side picked it.
 
 ## what it depends on
 
 - `cryptography` gives PBKDF2, HKDF, HMAC, AES, TripleDES and PKCS7. only `cipher.py` imports it. TripleDES needs version 43 or later.
-- `sounddevice` and `numpy` record and play audio. only `audio.py` imports them.
-- `Pillow` makes image thumbnails. only `chat_log.py` imports it.
+- `sounddevice` and `numpy` record and play audio. only `audio.py` and `audio_process.py` import them.
+- `Pillow` makes image thumbnails and draws the buttons and icons. `chat_log.py`, `message_box.py`, `theme.py` and `icons.py` import it.
 
 ## how the tests are organized
 
@@ -102,6 +106,7 @@ the tests use `unittest`, in files named after the module they test. `tests/test
 - channel: one TCP connection with its cipher and frame counts, open once both sides prove the password.
 - discovery: the server's UDP broadcast of its address and port.
 - frame: a 4-byte length followed by its payload.
+- host: the person who runs the server. the window says host, and the code says server.
 - heartbeat: an empty message that shows the sender is still there.
 - key generation: a frame's sequence number divided by 24. each generation has its own keys.
 - key length: 256 or 128 for AES, or 56 for TripleDES. the server picks it, and the client follows.
