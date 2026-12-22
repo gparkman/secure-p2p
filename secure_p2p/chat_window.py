@@ -96,7 +96,7 @@ class ChatWindow:
         controls = tk.Frame(self._root, pady=EDGE_PADDING, bg=WINDOW_BACKGROUND)
         controls.pack(fill=tk.X, padx=EDGE_PADDING)
         self._role_choice = tk.StringVar(value=Role.SERVER.value)
-        self._key_choice = tk.IntVar(value=KeyLength.AES_128.value)
+        self._key_choice = tk.IntVar(value=KeyLength.AES_256.value)
         self._add_label(controls, "Mode:")
         self._add_radio(controls, "Server User", self._role_choice, Role.SERVER.value, self._on_role_change)
         self._add_radio(controls, "Client User", self._role_choice, Role.CLIENT.value, self._on_role_change)
@@ -104,6 +104,7 @@ class ChatWindow:
         self._key_radios = [
             self._add_radio(controls, "56-bit", self._key_choice, KeyLength.TRIPLE_DES_56.value),
             self._add_radio(controls, "128-bit", self._key_choice, KeyLength.AES_128.value),
+            self._add_radio(controls, "256-bit", self._key_choice, KeyLength.AES_256.value),
         ]
         self._add_label(controls, "    Password:")
         self._password_entry = self._add_entry(controls, PASSWORD_ENTRY_WIDTH, show=PASSWORD_MASK)

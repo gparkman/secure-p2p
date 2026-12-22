@@ -3,6 +3,7 @@
 import os
 import socket
 import threading
+import time
 
 from secure_p2p.cipher import KeyLength, SessionCipher
 from secure_p2p.protocol import (
@@ -37,24 +38,26 @@ class SecureChannel:
         self._send_lock = threading.Lock()
 
     @classmethod
-    def agree(cls, connection: socket.socket, role: Role, key_length: KeyLength, password: str) -> "SecureChannel":
+    def agree(
+        cls, connection: socket.socket, role: Role, key_length: KeyLength, password: str, deadline: float
+    ) -> "SecureChannel":
         """The server picks the salt, session id and key length. The client follows them."""
         if role is Role.SERVER:
             setup = SessionSetup(os.urandom(SALT_BYTES), os.urandom(SESSION_ID_BYTES), key_length)
             connection.sendall(frame_payload(encode_setup(setup)))
         else:
-            payload = _read_frame(connection)
+            payload = _read_frame(connection, deadline)
             if payload is None:
                 raise ConnectionError("the server closed before sending its setup")
             setup = decode_setup(payload)
         agreed = KeyLength(setup.key_length)
         return cls(connection, role, agreed, SessionCipher(agreed, password, setup.salt, setup.session_id))
 
-    def confirm_password(self) -> None:
+    def confirm_password(self, deadline: float) -> None:
         """Each side proves it holds the key by sealing a hello the other can open, before any chat is allowed."""
         if self._role is Role.CLIENT:
             self.send(HELLO)
-        payload = _read_frame(self._connection)
+        payload = _read_frame(self._connection, deadline)
         if payload is None:
             raise ConnectionError("the other side hung up, so the passwords probably don't match")
         try:
@@ -75,7 +78,11 @@ class SecureChannel:
             )
             frame = frame_payload(payload)
             self._sent_count += 1
-            self._connection.sendall(frame)
+            try:
+                self._connection.sendall(frame)
+            except OSError:
+                hang_up(self._connection)  # Part of the frame may be out, so nothing sent after it could be read.
+                raise
         return payload
 
     def receive(self) -> tuple[bytes, bytes] | None:
@@ -97,19 +104,32 @@ def associated_data(sender: Role, sequence: int) -> bytes:
     return sender.value.encode(TEXT_ENCODING) + sequence.to_bytes(SEQUENCE_BYTES, BYTE_ORDER)
 
 
-def _read_frame(connection: socket.socket) -> bytes | None:
-    header = _read_exactly(connection, FRAME_LENGTH_BYTES)
+def hang_up(connection: socket.socket) -> None:
+    try:
+        connection.shutdown(socket.SHUT_RDWR)
+    except OSError:
+        pass  # Already shut down.
+
+
+def _read_frame(connection: socket.socket, deadline: float | None = None) -> bytes | None:
+    header = _read_exactly(connection, FRAME_LENGTH_BYTES, deadline)
     if header is None:
         return None
     size = int.from_bytes(header, BYTE_ORDER)
     if size > MAX_FRAME_BYTES:
         raise ValueError(f"frame of {size} bytes is over the {MAX_FRAME_BYTES} byte limit")
-    return _read_exactly(connection, size)
+    return _read_exactly(connection, size, deadline)
 
 
-def _read_exactly(connection: socket.socket, size: int) -> bytes | None:
+def _read_exactly(connection: socket.socket, size: int, deadline: float | None) -> bytes | None:
+    """The socket's own timeout restarts with every byte. The deadline doesn't, so a slow trickle can't outlast it."""
     received = bytearray()
     while len(received) < size:
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("the time limit ran out")
+            connection.settimeout(remaining)
         piece = connection.recv(size - len(received))
         if not piece:
             return None

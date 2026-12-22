@@ -32,6 +32,7 @@ class MessageType(IntEnum):
     FILE_HEADER = 1
     CHUNK = 2
     DISCONNECT = 3
+    HEARTBEAT = 4
 
 
 @dataclass(frozen=True)
@@ -67,7 +68,12 @@ class Disconnect:
     pass
 
 
-Message = Text | TransferStart | Chunk | Disconnect
+@dataclass(frozen=True)
+class Heartbeat:
+    """Says the sender is still there, so a quiet chat can be told apart from a dead connection."""
+
+
+Message = Text | TransferStart | Chunk | Disconnect | Heartbeat
 
 
 class MalformedMessageError(ValueError):
@@ -79,7 +85,7 @@ class FrameTooLargeError(ValueError):
 
 
 def is_shown_as_ciphertext(message: Message) -> bool:
-    """Chunks would flood the ciphertext log, and a disconnect has nothing to show."""
+    """Chunks would flood the ciphertext log, and a disconnect or heartbeat has nothing to show."""
     return isinstance(message, (Text, TransferStart))
 
 
@@ -99,6 +105,8 @@ def encode_message(message: Message) -> bytes:
             return bytes([MessageType.CHUNK]) + content
         case Disconnect():
             return bytes([MessageType.DISCONNECT])
+        case Heartbeat():
+            return bytes([MessageType.HEARTBEAT])
 
 
 def decode_message(plaintext: bytes) -> Message:
@@ -125,6 +133,8 @@ def decode_message(plaintext: bytes) -> Message:
             return Chunk(body)
         case MessageType.DISCONNECT:
             return Disconnect()
+        case MessageType.HEARTBEAT:
+            return Heartbeat()
 
 
 def split_attachment(attachment: Attachment) -> Iterator[Message]:
