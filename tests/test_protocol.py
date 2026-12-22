@@ -16,7 +16,6 @@ from secure_p2p.protocol import (
     encode_message,
     encode_setup,
     frame_payload,
-    is_shown_as_ciphertext,
     split_attachment,
 )
 
@@ -101,12 +100,6 @@ class AttachmentTransferTest(unittest.TestCase):
 
     def test_ignores_chunks_without_a_header(self):
         self.assertIsNone(AttachmentAssembler().add_chunk(Chunk(b"stray")))
-
-    def test_only_text_and_headers_show_as_ciphertext(self):
-        self.assertTrue(is_shown_as_ciphertext(Text("hi")))
-        self.assertTrue(is_shown_as_ciphertext(TransferStart("a", 1, is_voice=False)))
-        self.assertFalse(is_shown_as_ciphertext(Chunk(b"x")))
-        self.assertFalse(is_shown_as_ciphertext(Disconnect()))
 
 
 class SessionSetupTest(unittest.TestCase):
