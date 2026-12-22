@@ -2,62 +2,53 @@
 
 import queue
 import threading
+import time
 import tkinter as tk
+from collections import deque
 from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
-from tkinter import filedialog, messagebox
+from tkinter import filedialog, messagebox, ttk
 
-from secure_p2p.audio import AudioError, VoiceRecorder, play_wav
-from secure_p2p.chat_log import CiphertextLog, PlaintextLog
+from secure_p2p.audio import AudioError, VoicePlayer, VoiceRecorder
+from secure_p2p.chat_log import YOU, ChatLog
 from secure_p2p.cipher import KeyLength
 from secure_p2p.discovery import MAX_PORT, parse_port
+from secure_p2p.downloads import save_to_downloads
+from secure_p2p.message_box import MessageBox, StagedMedia
 from secure_p2p.peer import (
     TCP_PORT,
     AttachmentReceived,
-    CiphertextShown,
+    AttachmentSent,
     Closed,
     Connected,
-    NotConnectedError,
     Peer,
     PeerEvent,
     StatusChanged,
     TextReceived,
+    TextSent,
 )
 from secure_p2p.protocol import CHUNK_SIZE, TEXT_ENCODING, Attachment, FrameTooLargeError, Role
-from secure_p2p.theme import (
-    ACCENT_BLUE,
-    ACCENT_RED,
-    BOLD_FONT,
-    BOX_BACKGROUND,
-    BUTTON_BACKGROUND,
-    ENTRY_FONT,
-    FONT,
-    MUTED_TEXT_COLOR,
-    RECORDING_BUTTON_BACKGROUND,
-    TEXT_COLOR,
-    WINDOW_BACKGROUND,
-    make_button,
-)
+from secure_p2p.theme import ACCENT_BUTTON_STYLE, BUTTON_STYLE, FONT, Theme, px
 
-WINDOW_TITLE = "Secure-P2P"
-WINDOW_SIZE = "1100x700"
+WINDOW_TITLE = "gparkman"
+WINDOW_WIDTH = 800
+WINDOW_HEIGHT = 600
+MIN_WINDOW_HEIGHT = 300
 UI_POLL_MS = 50
-SHIFT_KEY_MASK = 0x0001
-EDGE_PADDING = 10
-GAP = 5
-WIDE_GAP = 15
-MESSAGE_BOX_HEIGHT_LINES = 4
-BUTTON_GAP = 2
-BOX_BOTTOM_GAP = 8
-BUTTON_WIDTH = 8
-WIDE_BUTTON_WIDTH = 10
-PASSWORD_ENTRY_WIDTH = 16
+# After this long, waiting calls let the window redraw first, so a flood of messages can't freeze it.
+UI_CALLS_SECONDS = 0.05
+REDRAW_MS = 10
+SOUND_BAR_COUNT = 7
+SOUND_BAR_MS = 80
+EDGE_PADDING = 12
+GAP = 7
+LABEL_GAP = 5
 PASSWORD_MASK = "•"
-IP_ENTRY_WIDTH = 16
-PORT_ENTRY_WIDTH = 6
-DISCOVERY_HINT = "(leave blank to find the server on your network)"
-NO_MEDIA_STAGED = "No file or voice clip selected."
+IP_ENTRY_WIDTH = 14
+PORT_ENTRY_WIDTH = 5
+PASSWORD_ENTRY_WIDTH = 12
+KEY_LENGTHS = (KeyLength.AES_256, KeyLength.AES_128, KeyLength.TRIPLE_DES_56)
 FILE_TYPES = [
     ("All Files", "*.*"),
     ("Document Files", "*.txt *.md *.pdf *.docx"),
@@ -65,10 +56,7 @@ FILE_TYPES = [
     ("Video Files", "*.mp4 *.mov *.avi"),
     ("Image Files", "*.png *.jpg *.jpeg *.gif *.bmp"),
 ]
-SPEAKER_LABELS = {Role.SERVER: "Server: ", Role.CLIENT: "Client: "}
-
-# A file is read only when it's sent. A voice clip is already in memory.
-StagedMedia = Path | Attachment
+SPEAKER_NAMES = {Role.SERVER: "Host", Role.CLIENT: "Client"}
 
 
 class ChatWindow:
@@ -76,163 +64,100 @@ class ChatWindow:
         self._root = root
         self._peer: Peer | None = None
         self._role = Role.SERVER
-        self._staged: StagedMedia | None = None
         self._recorder: VoiceRecorder | None = None
+        self._player = VoicePlayer()
         self._ui_calls: queue.SimpleQueue[tuple[Callable, tuple]] = queue.SimpleQueue()
+        # Texts and the goodbye leave in order from one thread, because a slow upload can block a send for seconds.
+        self._outbox: queue.Queue[tuple[Callable, tuple]] = queue.Queue()
 
         root.title(WINDOW_TITLE)
-        root.geometry(WINDOW_SIZE)
-        root.config(bg=WINDOW_BACKGROUND)
-        root.option_add("*Font", FONT)
+        root.geometry(f"{px(WINDOW_WIDTH)}x{px(WINDOW_HEIGHT)}")
+        theme = Theme(root)
+        # Locked during a chat, because changing them then would do nothing.
+        self._connection_controls: list[ttk.Widget] = []
         self._build_controls()
-        columns = tk.Frame(root, bg=WINDOW_BACKGROUND)
-        columns.pack(fill=tk.BOTH, expand=True, padx=EDGE_PADDING, pady=GAP)
-        self._build_left_column(columns)
-        self._build_right_column(columns)
+        self._message_box = MessageBox(
+            root,
+            theme,
+            on_send=self._send_message,
+            on_attach=self._browse_for_file,
+            on_record=self._toggle_recording,
+        )
+        # Packed first, so a short window shrinks the chat instead of cutting this off.
+        self._message_box.frame.pack(side=tk.BOTTOM, fill=tk.X, padx=px(EDGE_PADDING), pady=(px(GAP), px(EDGE_PADDING)))
+        self._chat_log = ChatLog(root, theme, on_play=self._play_voice, on_download=self._save_attachment)
+        self._chat_log.frame.pack(fill=tk.BOTH, expand=True, padx=px(EDGE_PADDING))
+        self._chat_log.add_status("Not connected")
+        self._widen_to_fit()
         self._run_ui_calls()
+        threading.Thread(target=self._run_outbox, daemon=True).start()
+
+    def _widen_to_fit(self) -> None:
+        """The macOS font is wider than the Windows one, so the top row can need more than the usual width."""
+        self._root.update_idletasks()
+        width = max(px(WINDOW_WIDTH), self._root.winfo_reqwidth())
+        self._root.minsize(width, px(MIN_WINDOW_HEIGHT))
+        self._root.geometry(f"{width}x{px(WINDOW_HEIGHT)}")
 
     def _build_controls(self) -> None:
-        controls = tk.Frame(self._root, pady=EDGE_PADDING, bg=WINDOW_BACKGROUND)
-        controls.pack(fill=tk.X, padx=EDGE_PADDING)
-        self._role_choice = tk.StringVar(value=Role.SERVER.value)
-        self._key_choice = tk.IntVar(value=KeyLength.AES_256.value)
-        self._add_label(controls, "Mode:")
-        self._add_radio(controls, "Server User", self._role_choice, Role.SERVER.value, self._on_role_change)
-        self._add_radio(controls, "Client User", self._role_choice, Role.CLIENT.value, self._on_role_change)
-        self._add_label(controls, "    Key Length:")
-        self._key_radios = [
-            self._add_radio(controls, "56-bit", self._key_choice, KeyLength.TRIPLE_DES_56.value),
-            self._add_radio(controls, "128-bit", self._key_choice, KeyLength.AES_128.value),
-            self._add_radio(controls, "256-bit", self._key_choice, KeyLength.AES_256.value),
-        ]
-        self._add_label(controls, "    Password:")
-        self._password_entry = self._add_entry(controls, PASSWORD_ENTRY_WIDTH, show=PASSWORD_MASK)
-        make_button(
-            controls, "Start Server / Connect", self._start_session, color=ACCENT_BLUE, font=BOLD_FONT, height=1
-        ).pack(side=tk.LEFT, padx=WIDE_GAP)
-        self._disconnect_button = make_button(controls, "Disconnect", self._disconnect, state=tk.DISABLED)
-        self._disconnect_button.pack(side=tk.LEFT, padx=GAP)
-
-        address_row = tk.Frame(self._root, bg=WINDOW_BACKGROUND)
-        address_row.pack(fill=tk.X, padx=EDGE_PADDING)
-        self._add_label(address_row, "Server IP:")
-        self._server_ip_entry = self._add_entry(address_row, IP_ENTRY_WIDTH)
-        self._add_label(address_row, DISCOVERY_HINT, MUTED_TEXT_COLOR)
-        self._add_label(address_row, "    Port:")
-        self._port_entry = self._add_entry(address_row, PORT_ENTRY_WIDTH)
-        self._port_entry.insert(0, str(TCP_PORT))
-        self._on_role_change()
-
-    def _add_label(self, parent: tk.Misc, text: str, color: str = TEXT_COLOR) -> None:
-        tk.Label(parent, text=text, bg=WINDOW_BACKGROUND, fg=color, font=FONT).pack(side=tk.LEFT, padx=GAP)
-
-    def _add_entry(self, parent: tk.Misc, width: int, **options) -> tk.Entry:
-        entry = tk.Entry(
-            parent,
-            width=width,
-            font=ENTRY_FONT,
-            bg=BOX_BACKGROUND,
-            fg=TEXT_COLOR,
-            disabledbackground=WINDOW_BACKGROUND,
-            **options,
+        controls = ttk.Frame(self._root)
+        controls.pack(fill=tk.X, padx=px(EDGE_PADDING), pady=(px(EDGE_PADDING), px(GAP)))
+        self._key_choice = tk.IntVar(self._root, KeyLength.AES_256.value)
+        # The right side is packed first and the password last, so the password also gets the width that's left.
+        for key_length in reversed(KEY_LENGTHS):
+            choice = ttk.Radiobutton(
+                controls, text=str(key_length.value), variable=self._key_choice, value=key_length.value
+            )
+            choice.pack(side=tk.RIGHT, padx=(px(GAP), 0))
+            self._connection_controls.append(choice)
+        ttk.Label(controls, text="Key Length:").pack(side=tk.RIGHT, padx=(px(GAP), 0))
+        self._disconnect_button = ttk.Button(
+            controls, text="Disconnect", command=self._disconnect, style=BUTTON_STYLE, state=tk.DISABLED
         )
-        entry.pack(side=tk.LEFT, padx=GAP)
+        self._disconnect_button.pack(side=tk.RIGHT, padx=(px(GAP), 0))
+        for text, role in (("Connect", Role.CLIENT), ("Host", Role.SERVER)):
+            button = ttk.Button(
+                controls, text=text, command=lambda role=role: self._start_session(role), style=ACCENT_BUTTON_STYLE
+            )
+            button.pack(side=tk.RIGHT, padx=(px(GAP), 0))
+            self._connection_controls.append(button)
+        self._server_ip_entry = self._add_entry(controls, "IP:", width=IP_ENTRY_WIDTH)
+        self._port_entry = self._add_entry(controls, "Port:", width=PORT_ENTRY_WIDTH)
+        self._port_entry.insert(0, str(TCP_PORT))
+        self._password_entry = self._add_entry(controls, "Password:", width=PASSWORD_ENTRY_WIDTH, show=PASSWORD_MASK)
+        self._password_entry.pack(fill=tk.X, expand=True)
+
+    def _add_entry(self, parent: tk.Misc, label: str, **options) -> ttk.Entry:
+        ttk.Label(parent, text=label).pack(side=tk.LEFT, padx=(0, px(LABEL_GAP)))
+        entry = ttk.Entry(parent, font=FONT, **options)
+        entry.pack(side=tk.LEFT, padx=(0, px(GAP)))
+        self._connection_controls.append(entry)
         return entry
 
-    def _add_panel(self, parent: tk.Misc, title: str) -> tk.LabelFrame:
-        panel = tk.LabelFrame(
-            parent,
-            text=title,
-            font=BOLD_FONT,
-            padx=EDGE_PADDING,
-            pady=EDGE_PADDING,
-            bg=WINDOW_BACKGROUND,
-            fg=TEXT_COLOR,
-        )
-        panel.pack(fill=tk.X)
-        return panel
-
-    def _add_radio(
-        self, parent: tk.Misc, text: str, variable: tk.Variable, value, command: Callable[[], None] | None = None
-    ) -> tk.Radiobutton:
-        radio = tk.Radiobutton(
-            parent,
-            text=text,
-            variable=variable,
-            value=value,
-            command=command,
-            bg=WINDOW_BACKGROUND,
-            fg=TEXT_COLOR,
-            disabledforeground=MUTED_TEXT_COLOR,
-            selectcolor=BOX_BACKGROUND,
-            font=FONT,
-        )
-        radio.pack(side=tk.LEFT)
-        return radio
-
-    def _on_role_change(self) -> None:
-        # The client follows whatever key length the server picks, and only the client needs the server's IP.
-        is_server = self._role_choice.get() == Role.SERVER.value
-        for radio in self._key_radios:
-            radio.config(state=tk.NORMAL if is_server else tk.DISABLED)
-        self._server_ip_entry.config(state=tk.DISABLED if is_server else tk.NORMAL)
-
-    def _build_left_column(self, parent: tk.Misc) -> None:
-        column = tk.Frame(parent, bg=WINDOW_BACKGROUND)
-        column.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=(0, GAP))
-        self._plaintext_log = PlaintextLog(column, on_play=self._play_voice, on_download=self._save_attachment)
-        self._plaintext_log.frame.pack(fill=tk.BOTH, expand=True, pady=(0, GAP))
-
-        message_box = self._add_panel(column, "Send Message:")
-        self._message_entry = tk.Text(
-            message_box,
-            font=ENTRY_FONT,
-            wrap=tk.WORD,
-            height=MESSAGE_BOX_HEIGHT_LINES,
-            bg=BOX_BACKGROUND,
-            fg=TEXT_COLOR,
-            insertbackground=TEXT_COLOR,
-            highlightbackground=WINDOW_BACKGROUND,
-        )
-        self._message_entry.pack(fill=tk.X, expand=True, pady=(0, BOX_BOTTOM_GAP))
-        self._message_entry.bind("<Return>", self._on_return_key)
-        buttons = tk.Frame(message_box, bg=WINDOW_BACKGROUND)
-        buttons.pack(fill=tk.X)
-        self._record_button = make_button(
-            buttons, "Record Voice", self._toggle_recording, color=ACCENT_RED, font=BOLD_FONT, width=WIDE_BUTTON_WIDTH
-        )
-        self._record_button.pack(side=tk.LEFT, padx=BUTTON_GAP)
-        make_button(buttons, "Browse...", self._browse_for_file, width=BUTTON_WIDTH).pack(side=tk.LEFT, padx=BUTTON_GAP)
-        make_button(buttons, "Send", self._send_message, color=ACCENT_BLUE, font=BOLD_FONT, width=BUTTON_WIDTH).pack(
-            side=tk.RIGHT, padx=BUTTON_GAP
-        )
-        self._clear_button = make_button(buttons, "Clear", self._clear_staged, state=tk.DISABLED, width=BUTTON_WIDTH)
-        self._clear_button.pack(side=tk.RIGHT, padx=BUTTON_GAP)
-        # Packed last, so a long file name is cut off instead of pushing the buttons out.
-        self._media_status = tk.Label(
-            buttons, text=NO_MEDIA_STAGED, fg=MUTED_TEXT_COLOR, anchor="w", font=FONT, bg=WINDOW_BACKGROUND
-        )
-        self._media_status.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=GAP)
-
-    def _build_right_column(self, parent: tk.Misc) -> None:
-        column = tk.Frame(parent, bg=WINDOW_BACKGROUND)
-        column.pack(side=tk.RIGHT, fill=tk.BOTH, expand=True, padx=(GAP, 0))
-        self._ciphertext_log = CiphertextLog(column)
-        self._ciphertext_log.frame.pack(fill=tk.BOTH, expand=True, pady=(0, GAP))
+    def _set_connected(self, is_connected: bool) -> None:
+        self._disconnect_button.config(state=tk.NORMAL if is_connected else tk.DISABLED)
+        for control in self._connection_controls:
+            control.config(state=tk.DISABLED if is_connected else tk.NORMAL)
 
     def _call_on_ui(self, function: Callable, *arguments) -> None:
         self._ui_calls.put((function, arguments))
 
     def _run_ui_calls(self) -> None:
         # Reschedule even if a call raises, so one failure can't stop the window from updating. Tk still reports it.
+        deadline = time.monotonic() + UI_CALLS_SECONDS
         try:
-            while not self._ui_calls.empty():
+            while not self._ui_calls.empty() and time.monotonic() < deadline:
                 function, arguments = self._ui_calls.get()
                 function(*arguments)
         finally:
-            self._root.after(UI_POLL_MS, self._run_ui_calls)
+            self._root.after(UI_POLL_MS if self._ui_calls.empty() else REDRAW_MS, self._run_ui_calls)
 
-    def _start_session(self) -> None:
+    def _run_outbox(self) -> None:
+        while True:
+            function, arguments = self._outbox.get()
+            function(*arguments)
+
+    def _start_session(self, role: Role) -> None:
         password = self._password_entry.get()
         if not password:
             messagebox.showerror("Missing Password", "Both people type the same password before connecting.")
@@ -243,90 +168,86 @@ class ChatWindow:
             return
         if self._peer is not None:
             self._peer.close()
-        self._role = Role(self._role_choice.get())
+        self._role = role
         peer = Peer(
-            self._role,
+            role,
             KeyLength(self._key_choice.get()),
             password,
             lambda event: self._call_on_ui(self._handle_peer_event, peer, event),
             tcp_port=port,
-            server_ip=self._server_ip_entry.get().strip() or None if self._role is Role.CLIENT else None,
+            server_ip=self._server_ip_entry.get().strip() or None if role is Role.CLIENT else None,
         )
         self._peer = peer
-        self._disconnect_button.config(state=tk.DISABLED)
         peer.start()
 
     def _disconnect(self) -> None:
         if self._peer is not None:
-            self._peer.close(should_notify_peer=True)
-        self._disconnect_button.config(state=tk.DISABLED)
-        self._plaintext_log.add_status("[*] You have been disconnected.")
+            self._outbox.put((self._peer.close, (True,)))
+        self._set_connected(False)
+        self._chat_log.add_status("You disconnected.")
 
     def _handle_peer_event(self, peer: Peer, event: PeerEvent) -> None:
         if peer is not self._peer:
             return  # A session the user already replaced is still winding down.
-        other_role = self._role.other
+        their_name = SPEAKER_NAMES[self._role.other]
         match event:
             case StatusChanged(text):
-                self._plaintext_log.add_status(text)
-            case Connected():
-                self._disconnect_button.config(state=tk.NORMAL)
+                self._chat_log.add_status(text)
+            case Connected(key_length):
+                self._key_choice.set(key_length.value)
+                self._set_connected(True)
+                self._message_box.focus()
             case Closed():
-                self._disconnect_button.config(state=tk.DISABLED)
-            case CiphertextShown(payload):
-                self._ciphertext_log.add_payload(payload)
-            case TextReceived(body):
-                self._plaintext_log.add_message(SPEAKER_LABELS[other_role], body, other_role)
-            case AttachmentReceived(attachment):
-                self._plaintext_log.add_attachment(SPEAKER_LABELS[other_role], attachment, other_role)
+                self._set_connected(False)
+            case TextSent(body, ciphertext):
+                self._chat_log.add_message(YOU, body, ciphertext)
+            case TextReceived(body, ciphertext):
+                self._chat_log.add_message(their_name, body, ciphertext)
+            case AttachmentSent(attachment, ciphertext):
+                self._chat_log.add_attachment(YOU, attachment, ciphertext)
+            case AttachmentReceived(attachment, ciphertext):
+                self._chat_log.add_attachment(their_name, attachment, ciphertext)
 
     def _require_connected_peer(self) -> Peer | None:
         if self._peer is None or not self._peer.is_connected:
-            messagebox.showerror("Error", "No active connection!")
+            messagebox.showerror("Not Connected", "Connect to someone before you send a message.")
             return None
         return self._peer
 
-    def _on_return_key(self, event: tk.Event) -> str | None:
-        if event.state & SHIFT_KEY_MASK:
-            return None  # Shift+Return adds a new line.
-        self._send_message()
-        return "break"
-
     def _send_message(self) -> None:
-        body = self._message_entry.get("1.0", tk.END).strip()
-        if not body and self._staged is None:
+        body, staged = self._message_box.text, self._message_box.staged
+        if not body and staged is None:
             return
         peer = self._require_connected_peer()
         if peer is None:
             return
-        is_sent = self._send_text(peer, body) if self._staged is None else self._send_staged(peer, self._staged, body)
-        if is_sent:
-            self._message_entry.delete("1.0", tk.END)
+        if staged is None:
+            self._outbox.put((self._send_text, (peer, body)))
+        elif len(body.encode(TEXT_ENCODING)) > CHUNK_SIZE:
+            messagebox.showerror("Message Too Long", f"Text sent with a file can be up to {CHUNK_SIZE} bytes.")
+            return
+        else:
+            self._message_box.stage(None)
+            threading.Thread(target=self._send_staged, args=(peer, staged, body), daemon=True).start()
+        self._message_box.text = ""
 
-    def _send_text(self, peer: Peer, body: str) -> bool:
+    def _send_text(self, peer: Peer, body: str) -> None:
         try:
             peer.send_text(body)
         except FrameTooLargeError as error:
-            messagebox.showerror("Message Too Long", f"Split it into shorter messages: {error}")
-            return False
-        except (OSError, NotConnectedError) as error:
-            messagebox.showerror("Transmission Error", str(error))
-            return False
-        self._plaintext_log.add_message("You: ", body, self._role)
-        return True
+            self._call_on_ui(self._return_text, body, "Message Too Long", f"Split it into shorter messages: {error}")
+        except Exception as error:
+            self._call_on_ui(self._return_text, body, "Transmission Error", _explain_send_failure(peer, error))
 
-    def _send_staged(self, peer: Peer, staged: StagedMedia, caption: str) -> bool:
-        if len(caption.encode(TEXT_ENCODING)) > CHUNK_SIZE:
-            messagebox.showerror("Message Too Long", f"Text sent with a file can be up to {CHUNK_SIZE} bytes.")
-            return False
-        self._clear_staged()
-        threading.Thread(target=self._send_in_background, args=(peer, staged, caption, self._role), daemon=True).start()
-        return True
+    def _return_text(self, body: str, title: str, problem: str) -> None:
+        """Puts text that wasn't sent back in the box, above anything typed since."""
+        self._message_box.text = f"{body}\n{self._message_box.text}".strip()
+        messagebox.showerror(title, problem)
 
     def _browse_for_file(self) -> None:
         chosen = filedialog.askopenfilename(filetypes=FILE_TYPES)
         if chosen:
-            self._stage(Path(chosen))
+            self._message_box.stage(Path(chosen))
 
     def _toggle_recording(self) -> None:
         if self._recorder is None:
@@ -337,73 +258,59 @@ class ChatWindow:
                 messagebox.showerror("Audio Error", str(error))
                 return
             self._recorder = recorder
-            self._record_button.config(text="Stop Recording", bg=RECORDING_BUTTON_BACKGROUND)
-            self._media_status.config(text="Recording voice...", fg=ACCENT_RED)
+            self._show_loudness(deque([0.0] * SOUND_BAR_COUNT, maxlen=SOUND_BAR_COUNT), recorder)
             return
         wav_bytes = self._recorder.stop()
         self._recorder = None
-        self._record_button.config(text="Record Voice", bg=BUTTON_BACKGROUND)
-        self._stage(Attachment.voice(wav_bytes) if wav_bytes else self._staged)
+        self._message_box.show_microphone()
+        if wav_bytes:
+            self._message_box.stage(Attachment.voice(wav_bytes))
 
-    def _clear_staged(self) -> None:
-        self._stage(None)
+    def _show_loudness(self, loudnesses: deque[float], recorder: VoiceRecorder) -> None:
+        if recorder is not self._recorder:
+            return  # That recording stopped.
+        loudnesses.append(recorder.loudness)
+        self._message_box.show_sound_bars(loudnesses)
+        self._root.after(SOUND_BAR_MS, self._show_loudness, loudnesses, recorder)
 
-    def _stage(self, staged: StagedMedia | None) -> None:
-        self._staged = staged
-        match staged:
-            case None:
-                self._media_status.config(text=NO_MEDIA_STAGED, fg=MUTED_TEXT_COLOR)
-            case Path():
-                self._media_status.config(
-                    text=f"Attached: {staged.name} ({staged.stat().st_size} bytes)", fg=TEXT_COLOR
-                )
-            case Attachment():
-                self._media_status.config(
-                    text=f"Attached: voice recording ({len(staged.content)} bytes)", fg=TEXT_COLOR
-                )
-        self._clear_button.config(state=tk.DISABLED if staged is None else tk.NORMAL)
-        self._message_entry.focus_set()  # So Return sends it.
-
-    def _send_in_background(self, peer: Peer, staged: StagedMedia, caption: str, role: Role) -> None:
+    def _send_staged(self, peer: Peer, staged: StagedMedia, caption: str) -> None:
         try:
             attachment = staged if isinstance(staged, Attachment) else Attachment(staged.name, staged.read_bytes())
-        except OSError as error:
-            self._call_on_ui(self._report_unreadable_file, error, caption)
+        except (OSError, MemoryError) as error:
+            reason = error.strerror if isinstance(error, OSError) else "it is too large"
+            self._call_on_ui(self._return_text, caption, "File Error", f"Could not read {staged.name}: {reason}")
             return
-        attachment = replace(attachment, caption=caption)
-        self._call_on_ui(self._plaintext_log.add_attachment, "You: ", attachment, role)
         try:
-            peer.send_attachment(attachment)
-        except (OSError, NotConnectedError) as error:
-            self._call_on_ui(self._report_send_failure, peer, error)
-
-    def _report_unreadable_file(self, error: OSError, caption: str) -> None:
-        self._message_entry.insert("1.0", caption)  # It wasn't sent, so it goes back in the box.
-        messagebox.showerror("File Error", str(error))
-
-    def _report_send_failure(self, peer: Peer, error: Exception) -> None:
-        if peer is self._peer and peer.is_connected:
-            messagebox.showerror("Transmission Error", str(error))
-        # Otherwise the session already ended, and the log says why, so a popup would only repeat it.
+            peer.send_attachment(replace(attachment, caption=caption))
+        except Exception as error:
+            # The box is already empty, so without this line a file still waiting its turn would vanish unnoticed.
+            quoted_caption = f' with "{caption}"' if caption else ""
+            self._call_on_ui(
+                self._chat_log.add_status,
+                f"Not sent: {attachment.name}{quoted_caption}. {_explain_send_failure(peer, error)}",
+            )
 
     def _save_attachment(self, attachment: Attachment) -> None:
-        chosen = filedialog.asksaveasfilename(
-            defaultextension=".wav" if attachment.is_voice else "", initialfile=attachment.name
-        )
-        if not chosen:
-            return
         try:
-            Path(chosen).write_bytes(attachment.content)
+            path = save_to_downloads(attachment)
         except OSError as error:
-            messagebox.showerror("Error", f"Could not save file: {error}")
+            messagebox.showerror("File Error", f"Could not save {attachment.name}: {error.strerror}")
             return
-        messagebox.showinfo("Success", f"File successfully saved to {chosen}")
+        self._chat_log.add_status(f"Saved {path.name} to {path.parent}")
 
     def _play_voice(self, attachment: Attachment) -> None:
-        threading.Thread(target=self._play_in_background, args=(attachment.content,), daemon=True).start()
-
-    def _play_in_background(self, wav_bytes: bytes) -> None:
         try:
-            play_wav(wav_bytes)
+            self._player.play(attachment.content)
         except AudioError as error:
-            self._call_on_ui(messagebox.showerror, "Playback Error", str(error))
+            messagebox.showerror("Playback Error", str(error))
+
+    def stop_audio(self) -> None:
+        """Called once the window is gone, because audio runs in processes of its own."""
+        self._player.stop()
+        if self._recorder is not None:
+            self._recorder.stop()
+
+
+def _explain_send_failure(peer: Peer, error: Exception) -> str:
+    """Once a chat ends, the socket's own error only says that the socket is gone."""
+    return str(error) if peer.is_connected else "The chat ended first."

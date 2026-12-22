@@ -1,5 +1,6 @@
 """One side of a session. `on_event` is called from background threads."""
 
+import errno
 import socket
 import threading
 import time
@@ -22,13 +23,13 @@ from secure_p2p.protocol import (
     Chunk,
     Disconnect,
     Heartbeat,
+    MalformedMessageError,
     Message,
     Role,
     Text,
     TransferStart,
     decode_message,
     encode_message,
-    is_shown_as_ciphertext,
     split_attachment,
 )
 
@@ -43,7 +44,9 @@ SERVER_HANDSHAKE_SECONDS = 5.0
 CLIENT_HANDSHAKE_SECONDS = 15.0
 # Slows down anyone guessing passwords, because a wrong one doesn't stop the server.
 FAILED_HANDSHAKE_PAUSE_SECONDS = 1.0
-CONNECTION_LOST = "the connection was lost"
+# How long a side that leaves waits for the other to read the last messages and hang up.
+GOODBYE_SECONDS = 2.0
+CONNECTION_LOST = "The connection was lost."
 
 
 @dataclass(frozen=True)
@@ -53,7 +56,8 @@ class StatusChanged:
 
 @dataclass(frozen=True)
 class Connected:
-    pass
+    key_length: KeyLength
+    """The host's choice, which the client follows."""
 
 
 @dataclass(frozen=True)
@@ -62,21 +66,32 @@ class Closed:
 
 
 @dataclass(frozen=True)
-class CiphertextShown:
-    payload: bytes
+class TextSent:
+    body: str
+    ciphertext: bytes
 
 
 @dataclass(frozen=True)
 class TextReceived:
     body: str
+    ciphertext: bytes
+
+
+@dataclass(frozen=True)
+class AttachmentSent:
+    """Reported once the header is sent, so its ciphertext is the header's. The chunks follow."""
+
+    attachment: Attachment
+    ciphertext: bytes
 
 
 @dataclass(frozen=True)
 class AttachmentReceived:
     attachment: Attachment
+    ciphertext: bytes
 
 
-PeerEvent = StatusChanged | Connected | Closed | CiphertextShown | TextReceived | AttachmentReceived
+PeerEvent = StatusChanged | Connected | Closed | TextSent | TextReceived | AttachmentSent | AttachmentReceived
 
 
 class NotConnectedError(RuntimeError):
@@ -102,6 +117,7 @@ class Peer:
         self._discovery_port = discovery_port
         self._server_ip = server_ip
         self._stopped = threading.Event()
+        self._is_leaving = False
         self._connection: socket.socket | None = None
         # Set once the password is confirmed, so having a channel means the chat is open.
         self._channel: SecureChannel | None = None
@@ -112,26 +128,25 @@ class Peer:
 
     @property
     def is_connected(self) -> bool:
-        return self._channel is not None and not self._stopped.is_set()
+        return self._channel is not None and not self._is_leaving and not self._stopped.is_set()
 
     def start(self) -> None:
         threading.Thread(target=self._run, daemon=True).start()
 
     def send_text(self, body: str) -> None:
-        self._send(Text(body))
+        self._on_event(TextSent(body, self._send(Text(body))))
 
     def send_attachment(self, attachment: Attachment) -> None:
         # One attachment at a time, so two transfers never interleave their chunks.
         with self._attachment_lock:
-            for message in split_attachment(attachment):
-                self._send(message)
+            messages = split_attachment(attachment)
+            self._on_event(AttachmentSent(attachment, self._send(next(messages))))
+            for chunk in messages:
+                self._send(chunk)
 
     def close(self, should_notify_peer: bool = False) -> None:
         if should_notify_peer and self.is_connected:
-            try:
-                self._send(Disconnect())
-            except (OSError, NotConnectedError):
-                pass  # The peer is already gone, which is what closing wants anyway.
+            self._say_goodbye()
         self._stopped.set()
         with self._socket_lock:
             if self._listener is not None:
@@ -140,15 +155,26 @@ class Peer:
             hang_up(self._connection)
             self._connection.close()
 
+    def _say_goodbye(self) -> None:
+        """Closing with unread data resets the connection, which can destroy the last messages in both directions. So
+        this side only stops sending, and the peer thread keeps reading until the other side hangs up."""
+        self._is_leaving = True
+        try:
+            self._send(Disconnect())
+            self._connection.shutdown(socket.SHUT_WR)
+        except (OSError, NotConnectedError):
+            return  # The peer is already gone, which is what closing wants anyway.
+        self._stopped.wait(GOODBYE_SECONDS)
+
     def _run(self) -> None:
         try:
             self._channel = self._accept_client() if self._role is Role.SERVER else self._connect_to_server()
             if self._channel is not None:
-                self._on_event(Connected())
+                self._on_event(Connected(self._channel.key_length))
                 threading.Thread(target=self._send_heartbeats, daemon=True).start()
                 self._receive_until_closed(self._channel)
         except (OSError, ValueError) as error:
-            if not self._stopped.is_set():
+            if not self._stopped.is_set() and not self._is_leaving:
                 self._report(self._describe_failure(error))
         finally:
             self._stopped.set()
@@ -160,11 +186,11 @@ class Peer:
         self._on_event(StatusChanged(status))
 
     def _describe_failure(self, error: Exception) -> str:
-        if self._connection is not None:
-            return f"[!] Disconnected. Error: {_explain(error)}"
+        if self._channel is not None:
+            return f"Disconnected. {_explain(error)}"
         if self._role is Role.SERVER:
-            return f"[!] Server error: {error}"
-        return f"[!] Connection failed: {_explain(error)}"
+            return f"Could not host. {_explain(error)}"
+        return f"Could not connect. {_explain(error)}"
 
     def _open_channel(self, connection: socket.socket, time_limit: float) -> SecureChannel:
         with self._socket_lock:
@@ -175,8 +201,6 @@ class Peer:
         connection.settimeout(time_limit)
         deadline = time.monotonic() + time_limit
         channel = SecureChannel.agree(connection, self._role, self._key_length, self._password, deadline)
-        if self._role is Role.CLIENT:
-            self._report(f"[*] The server chose {channel.key_length.value}-bit.")
         channel.confirm_password(deadline)
         # From here on, heartbeats keep a healthy connection from ever being silent this long.
         connection.settimeout(SILENCE_LIMIT_SECONDS)
@@ -189,7 +213,7 @@ class Peer:
             return None
         with listener:
             listener.settimeout(SOCKET_POLL_SECONDS)
-            self._report(f"[*] Server active on {local_ip}:{self._tcp_port}.")
+            self._report(f"Hosting on {local_ip}:{self._tcp_port}. Waiting for someone to connect...")
             while not self._stopped.is_set():
                 announce_server(local_ip, self._tcp_port, self._discovery_port)
                 try:
@@ -202,34 +226,34 @@ class Peer:
                     connection.close()
                     if not self._stopped.is_set():
                         is_too_slow = isinstance(error, TimeoutError)
-                        reason = "it took too long to prove the password" if is_too_slow else _explain(error)
-                        self._report(f"[!] Turned away {address[0]}: {reason}. Still waiting...")
+                        reason = "They took too long to send the password." if is_too_slow else _explain(error)
+                        self._report(f"Turned away {address[0]}. {reason} Still waiting...")
                         self._stopped.wait(FAILED_HANDSHAKE_PAUSE_SECONDS)
                     continue
-                self._report(f"[+] Client connected from {address[0]}!")
+                self._report(f"Connected to {address[0]}")
                 return channel
         return None
 
     def _connect_to_server(self) -> SecureChannel | None:
         if self._server_ip:
             address = (self._server_ip, self._tcp_port)
-            self._report(f"[*] Connecting to {address[0]}:{address[1]}...")
+            self._report(f"Connecting to {address[0]}:{address[1]}...")
         else:
             address = self._discover_server()
             if address is None or self._stopped.is_set():
                 return None
-            self._report(f"[+] Found server at {address[0]}:{address[1]}! Connecting...")
+            self._report(f"Found the host at {address[0]}:{address[1]}. Connecting...")
         connection = socket.create_connection(address, CONNECT_TIMEOUT_SECONDS)
         channel = self._open_channel(connection, CLIENT_HANDSHAKE_SECONDS)
-        self._report("[+] Successfully connected to server!")
+        self._report(f"Connected to {address[0]}")
         return channel
 
     def _discover_server(self) -> tuple[str, int] | None:
-        self._report("[*] Searching for server on local network...")
+        self._report("Searching for the host on the local network...")
         try:
             listener = self._hold_listener(lambda: bind_announcement_listener(self._discovery_port))
         except OSError as error:
-            self._report(f"[!] UDP Bind error: {error}")
+            self._report(f"Could not search the local network. {_explain(error)}")
             return None
         if listener is None:
             return None
@@ -254,34 +278,34 @@ class Peer:
 
     def _receive_until_closed(self, channel: SecureChannel) -> None:
         assembler = AttachmentAssembler()
+        header_ciphertext = b""
         while not self._stopped.is_set():
             try:
                 received = channel.receive()
             except TimeoutError as error:
                 raise ConnectionError(
-                    f"nothing arrived for {SILENCE_LIMIT_SECONDS:.0f} seconds, so the connection was lost"
+                    f"Nothing arrived for {SILENCE_LIMIT_SECONDS:.0f} seconds, so the connection was lost."
                 ) from error
             if received is None:
                 raise ConnectionError(CONNECTION_LOST)
-            payload, plaintext = received
+            ciphertext, plaintext = received
             message = decode_message(plaintext)
-            if is_shown_as_ciphertext(message):
-                self._on_event(CiphertextShown(payload))
             finished = None
             match message:
                 case Text(body):
-                    self._on_event(TextReceived(body))
+                    self._on_event(TextReceived(body, ciphertext))
                 case TransferStart():
+                    header_ciphertext = ciphertext
                     finished = assembler.start(message)
                 case Chunk():
                     finished = assembler.add_chunk(message)
                 case Disconnect():
-                    self._report("[*] You have been disconnected.")
+                    self._report("The other side disconnected.")
                     return
                 case Heartbeat():
                     pass  # Its arrival already restarted the silence limit.
             if finished is not None:
-                self._on_event(AttachmentReceived(finished))
+                self._on_event(AttachmentReceived(finished, header_ciphertext))
 
     def _send_heartbeats(self) -> None:
         while not self._stopped.wait(HEARTBEAT_INTERVAL_SECONDS):
@@ -290,22 +314,31 @@ class Peer:
             except (OSError, NotConnectedError):
                 return  # The peer thread reports the lost connection.
 
-    def _send(self, message: Message) -> None:
+    def _send(self, message: Message) -> bytes:
         channel = self._channel
-        if channel is None or self._stopped.is_set():
+        is_too_late = self._is_leaving and not isinstance(message, Disconnect)
+        if channel is None or self._stopped.is_set() or is_too_late:
             raise NotConnectedError("No active connection!")
-        payload = channel.send(encode_message(message))
-        if is_shown_as_ciphertext(message):
-            self._on_event(CiphertextShown(payload))
+        return channel.send(encode_message(message))
 
 
 def _explain(error: Exception) -> str:
-    """Replaces the errors people actually meet, which each OS words differently, with plain ones."""
+    """Replaces the errors people actually meet, which each OS words differently, with plain sentences."""
     match error:
         case ConnectionRefusedError():
-            return "nobody is waiting there. check the IP and port, or the server may already be in a chat"
+            return "Nobody is hosting there right now."
         case TimeoutError():
-            return "no answer in time. check the IP and port, or the server may already be in a chat"
+            return "Nobody answered. Check the IP and port."
         case ConnectionResetError() | ConnectionAbortedError() | BrokenPipeError():
             return CONNECTION_LOST
+        case MalformedMessageError():
+            return "Both people need the same version of the app."
+        case socket.gaierror():
+            return "That IP isn't valid."
+        case OSError(errno=errno.EADDRINUSE):
+            return "That port is already in use. Pick another one."
+        case PermissionError():
+            return "This computer doesn't allow that port. Pick another one."
+        case OSError(errno=errno.ENETUNREACH | errno.EHOSTUNREACH | errno.EADDRNOTAVAIL):
+            return "This computer can't reach that IP."
     return str(error)

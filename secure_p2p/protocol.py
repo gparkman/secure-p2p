@@ -86,11 +86,6 @@ class FrameTooLargeError(ValueError):
     pass
 
 
-def is_shown_as_ciphertext(message: Message) -> bool:
-    """Chunks would flood the ciphertext log, and a disconnect or heartbeat has nothing to show."""
-    return isinstance(message, (Text, TransferStart))
-
-
 def encode_message(message: Message) -> bytes:
     match message:
         case Text(body):
