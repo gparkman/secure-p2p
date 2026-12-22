@@ -2,10 +2,11 @@
 
 import socket
 import threading
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 
-from secure_p2p.channel import SecureChannel
+from secure_p2p.channel import SecureChannel, hang_up
 from secure_p2p.cipher import KeyLength
 from secure_p2p.discovery import (
     DATAGRAM_BYTES,
@@ -20,6 +21,7 @@ from secure_p2p.protocol import (
     AttachmentAssembler,
     Chunk,
     Disconnect,
+    Heartbeat,
     Message,
     Role,
     Text,
@@ -33,6 +35,15 @@ from secure_p2p.protocol import (
 TCP_PORT = 5000
 # A waiting server announces itself, and a waiting peer notices close(), this often.
 SOCKET_POLL_SECONDS = 1.0
+HEARTBEAT_INTERVAL_SECONDS = 5.0
+SILENCE_LIMIT_SECONDS = 15.0
+CONNECT_TIMEOUT_SECONDS = 10.0
+# The server checks one client at a time, so a client waits longer than the server spends on a silent stranger.
+SERVER_HANDSHAKE_SECONDS = 5.0
+CLIENT_HANDSHAKE_SECONDS = 15.0
+# Slows down anyone guessing passwords, because a wrong one doesn't stop the server.
+FAILED_HANDSHAKE_PAUSE_SECONDS = 1.0
+CONNECTION_LOST = "the connection was lost"
 
 
 @dataclass(frozen=True)
@@ -96,7 +107,7 @@ class Peer:
         self._channel: SecureChannel | None = None
         # close() closes this under the lock, so a new session can bind the port as soon as close() returns.
         self._listener: socket.socket | None = None
-        self._listener_lock = threading.Lock()
+        self._socket_lock = threading.Lock()
         self._attachment_lock = threading.Lock()
 
     @property
@@ -122,23 +133,19 @@ class Peer:
             except (OSError, NotConnectedError):
                 pass  # The peer is already gone, which is what closing wants anyway.
         self._stopped.set()
-        with self._listener_lock:
+        with self._socket_lock:
             if self._listener is not None:
                 self._listener.close()
-        connection = self._connection
-        if connection is not None:
-            try:
-                connection.shutdown(socket.SHUT_RDWR)
-            except OSError:
-                pass  # Already shut down by the other side.
-            connection.close()
+        if self._connection is not None:
+            hang_up(self._connection)
+            self._connection.close()
 
     def _run(self) -> None:
         try:
-            self._connection = self._accept_client() if self._role is Role.SERVER else self._connect_to_server()
-            if self._connection is not None and not self._stopped.is_set():
-                self._channel = self._open_channel(self._connection)
+            self._channel = self._accept_client() if self._role is Role.SERVER else self._connect_to_server()
+            if self._channel is not None:
                 self._on_event(Connected())
+                threading.Thread(target=self._send_heartbeats, daemon=True).start()
                 self._receive_until_closed(self._channel)
         except (OSError, ValueError) as error:
             if not self._stopped.is_set():
@@ -154,19 +161,28 @@ class Peer:
 
     def _describe_failure(self, error: Exception) -> str:
         if self._connection is not None:
-            return f"[!] Disconnected. Error: {error}"
+            return f"[!] Disconnected. Error: {_explain(error)}"
         if self._role is Role.SERVER:
             return f"[!] Server error: {error}"
-        return f"[!] Connection failed: {error}"
+        return f"[!] Connection failed: {_explain(error)}"
 
-    def _open_channel(self, connection: socket.socket) -> SecureChannel:
-        channel = SecureChannel.agree(connection, self._role, self._key_length, self._password)
+    def _open_channel(self, connection: socket.socket, time_limit: float) -> SecureChannel:
+        with self._socket_lock:
+            if self._stopped.is_set():
+                connection.close()
+                raise ConnectionAbortedError("the session was closed while connecting")
+            self._connection = connection
+        connection.settimeout(time_limit)
+        deadline = time.monotonic() + time_limit
+        channel = SecureChannel.agree(connection, self._role, self._key_length, self._password, deadline)
         if self._role is Role.CLIENT:
             self._report(f"[*] The server chose {channel.key_length.value}-bit.")
-        channel.confirm_password()
+        channel.confirm_password(deadline)
+        # From here on, heartbeats keep a healthy connection from ever being silent this long.
+        connection.settimeout(SILENCE_LIMIT_SECONDS)
         return channel
 
-    def _accept_client(self) -> socket.socket | None:
+    def _accept_client(self) -> SecureChannel | None:
         local_ip = find_local_ip()
         listener = self._hold_listener(lambda: socket.create_server((local_ip, self._tcp_port)))
         if listener is None:
@@ -180,12 +196,21 @@ class Peer:
                     connection, address = listener.accept()
                 except TimeoutError:
                     continue
-                connection.settimeout(None)
+                try:
+                    channel = self._open_channel(connection, SERVER_HANDSHAKE_SECONDS)
+                except (OSError, ValueError) as error:
+                    connection.close()
+                    if not self._stopped.is_set():
+                        is_too_slow = isinstance(error, TimeoutError)
+                        reason = "it took too long to prove the password" if is_too_slow else _explain(error)
+                        self._report(f"[!] Turned away {address[0]}: {reason}. Still waiting...")
+                        self._stopped.wait(FAILED_HANDSHAKE_PAUSE_SECONDS)
+                    continue
                 self._report(f"[+] Client connected from {address[0]}!")
-                return connection
+                return channel
         return None
 
-    def _connect_to_server(self) -> socket.socket | None:
+    def _connect_to_server(self) -> SecureChannel | None:
         if self._server_ip:
             address = (self._server_ip, self._tcp_port)
             self._report(f"[*] Connecting to {address[0]}:{address[1]}...")
@@ -194,9 +219,10 @@ class Peer:
             if address is None or self._stopped.is_set():
                 return None
             self._report(f"[+] Found server at {address[0]}:{address[1]}! Connecting...")
-        connection = socket.create_connection(address)
+        connection = socket.create_connection(address, CONNECT_TIMEOUT_SECONDS)
+        channel = self._open_channel(connection, CLIENT_HANDSHAKE_SECONDS)
         self._report("[+] Successfully connected to server!")
-        return connection
+        return channel
 
     def _discover_server(self) -> tuple[str, int] | None:
         self._report("[*] Searching for server on local network...")
@@ -220,7 +246,7 @@ class Peer:
         return None
 
     def _hold_listener(self, open_listener: Callable[[], socket.socket]) -> socket.socket | None:
-        with self._listener_lock:
+        with self._socket_lock:
             if self._stopped.is_set():
                 return None
             self._listener = open_listener()
@@ -229,9 +255,14 @@ class Peer:
     def _receive_until_closed(self, channel: SecureChannel) -> None:
         assembler = AttachmentAssembler()
         while not self._stopped.is_set():
-            received = channel.receive()
+            try:
+                received = channel.receive()
+            except TimeoutError as error:
+                raise ConnectionError(
+                    f"nothing arrived for {SILENCE_LIMIT_SECONDS:.0f} seconds, so the connection was lost"
+                ) from error
             if received is None:
-                return
+                raise ConnectionError(CONNECTION_LOST)
             payload, plaintext = received
             message = decode_message(plaintext)
             if is_shown_as_ciphertext(message):
@@ -247,8 +278,17 @@ class Peer:
                 case Disconnect():
                     self._report("[*] You have been disconnected.")
                     return
+                case Heartbeat():
+                    pass  # Its arrival already restarted the silence limit.
             if finished is not None:
                 self._on_event(AttachmentReceived(finished))
+
+    def _send_heartbeats(self) -> None:
+        while not self._stopped.wait(HEARTBEAT_INTERVAL_SECONDS):
+            try:
+                self._send(Heartbeat())
+            except (OSError, NotConnectedError):
+                return  # The peer thread reports the lost connection.
 
     def _send(self, message: Message) -> None:
         channel = self._channel
@@ -257,3 +297,15 @@ class Peer:
         payload = channel.send(encode_message(message))
         if is_shown_as_ciphertext(message):
             self._on_event(CiphertextShown(payload))
+
+
+def _explain(error: Exception) -> str:
+    """Replaces the errors people actually meet, which each OS words differently, with plain ones."""
+    match error:
+        case ConnectionRefusedError():
+            return "nobody is waiting there. check the IP and port, or the server may already be in a chat"
+        case TimeoutError():
+            return "no answer in time. check the IP and port, or the server may already be in a chat"
+        case ConnectionResetError() | ConnectionAbortedError() | BrokenPipeError():
+            return CONNECTION_LOST
+    return str(error)

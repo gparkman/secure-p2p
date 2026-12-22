@@ -1,7 +1,9 @@
 import queue
 import socket
 import threading
+import time
 import unittest
+from unittest import mock
 
 from secure_p2p.channel import HELLO, REKEY_EVERY_FRAMES, associated_data
 from secure_p2p.cipher import KeyLength, SessionCipher
@@ -20,6 +22,7 @@ from secure_p2p.protocol import (
     CHUNK_SIZE,
     FRAME_LENGTH_BYTES,
     MAX_FRAME_BYTES,
+    SETUP_BYTES,
     Attachment,
     FrameTooLargeError,
     Role,
@@ -30,6 +33,7 @@ from secure_p2p.protocol import (
 )
 
 EVENT_TIMEOUT_SECONDS = 10
+SUCCESS = StatusChanged("[+] Successfully connected to server!")
 PASSWORD = "correct horse"
 
 
@@ -159,17 +163,51 @@ class PeerRestartTest(unittest.TestCase):
 class HandshakeTest(unittest.TestCase):
     def test_a_wrong_password_fails_before_the_chat_opens(self):
         ports = find_free_ports()
-        _, server_events = start_peer(self, Role.SERVER, ports)
-        client, client_events = start_peer(self, Role.CLIENT, ports, password="wrong guess")
-        for events, expected in (
-            (server_events, "[!] Disconnected. Error: the other side typed a different password"),
-            (client_events, "[!] Disconnected. Error: the other side hung up, so the passwords probably don't match"),
-        ):
-            seen = events_until(events, Closed)
-            self.assertNotIn(Connected(), seen)
-            self.assertIn(StatusChanged(expected), seen)
+        start_peer(self, Role.SERVER, ports)
+        client, events = start_peer(self, Role.CLIENT, ports, password="wrong guess")
+        seen = events_until(events, Closed)
+        self.assertNotIn(Connected(), seen)
+        self.assertNotIn(SUCCESS, seen)
+        expected = "[!] Disconnected. Error: the other side hung up, so the passwords probably don't match"
+        self.assertIn(StatusChanged(expected), seen)
         with self.assertRaises(NotConnectedError):
             client.send_text("anyone there?")
+
+    def test_the_server_keeps_waiting_after_a_wrong_password(self):
+        ports = find_free_ports()
+        _, server_events = start_peer(self, Role.SERVER, ports)
+        _, wrong_events = start_peer(self, Role.CLIENT, ports, password="wrong guess")
+        wait_for(wrong_events, Closed)
+        client, client_events = start_peer(self, Role.CLIENT, ports)
+        seen = events_until(server_events, Connected)
+        wait_for(client_events, Connected)
+        self.assertTrue(any("a different password. Still waiting" in getattr(event, "text", "") for event in seen))
+        client.send_text("right one")
+        self.assertEqual(wait_for(server_events, TextReceived).body, "right one")
+
+    def test_a_client_closed_while_connecting_never_joins(self):
+        ports = find_free_ports()
+        _, server_events = start_peer(self, Role.SERVER, ports)
+        server_events.get(timeout=EVENT_TIMEOUT_SECONDS)
+        connect, is_connecting, may_finish = socket.create_connection, threading.Event(), threading.Event()
+
+        def connect_slowly(*arguments):
+            is_connecting.set()
+            may_finish.wait(EVENT_TIMEOUT_SECONDS)
+            return connect(*arguments)
+
+        with mock.patch("secure_p2p.peer.socket.create_connection", connect_slowly):
+            client, events = start_peer(self, Role.CLIENT, ports, server_ip=find_local_ip())
+            self.assertTrue(is_connecting.wait(EVENT_TIMEOUT_SECONDS))
+            client.close()
+            may_finish.set()
+            seen = events_until(events, Closed)
+        self.assertEqual([event for event in seen if isinstance(event, (StatusChanged, Connected))][1:], [])
+
+    def test_a_refused_connection_is_explained_in_plain_words(self):
+        _, events = start_peer(self, Role.CLIENT, find_free_ports(), server_ip=find_local_ip())
+        statuses = [event.text for event in events_until(events, Closed) if isinstance(event, StatusChanged)]
+        self.assertIn("nobody is waiting there", statuses[-1])
 
     def test_the_client_follows_the_servers_key_length(self):
         ports = find_free_ports()
@@ -202,8 +240,16 @@ class HostileClientTest(unittest.TestCase):
 
     def test_a_frame_over_the_limit_closes_the_connection(self):
         self.client.sendall((MAX_FRAME_BYTES + 1).to_bytes(4, "big"))
-        statuses = [event.text for event in events_until(self.events, Closed) if isinstance(event, StatusChanged)]
-        self.assertTrue(any("over the" in status for status in statuses), statuses)
+        self.assertIn("over the", wait_for(self.events, StatusChanged).text)
+        self.assertEqual(self.client.recv(1024)[:FRAME_LENGTH_BYTES], SETUP_BYTES.to_bytes(4, "big"))
+        self.assert_hung_up()
+
+    def assert_hung_up(self):
+        self.client.settimeout(EVENT_TIMEOUT_SECONDS)
+        try:
+            self.assertEqual(self.client.recv(1024), b"")
+        except ConnectionResetError:
+            pass  # Windows resets instead when the server closes with bytes unread.
 
     def test_a_replayed_frame_closes_the_connection(self):
         cipher = self.complete_handshake()
@@ -230,6 +276,79 @@ class HostileClientTest(unittest.TestCase):
         echo = cipher.encrypt(encode_message(Text("echo")), associated_data(Role.SERVER, 1), 0)
         self.client.sendall(frame_payload(echo))
         self.assertNotIn(TextReceived("echo"), events_until(self.events, Closed))
+
+
+@mock.patch("secure_p2p.peer.SERVER_HANDSHAKE_SECONDS", 1.0)
+class SlowStrangerTest(unittest.TestCase):
+    """Someone without the password holds the server's one place."""
+
+    def check_a_real_client_gets_in(self, stranger_sends):
+        ports = find_free_ports()
+        _, server_events = start_peer(self, Role.SERVER, ports)
+        server_events.get(timeout=EVENT_TIMEOUT_SECONDS)
+        with socket.create_connection((find_local_ip(), ports[0])) as stranger:
+            is_done = threading.Event()
+            trickle = threading.Thread(target=self.trickle, args=(stranger, stranger_sends, is_done))
+            trickle.start()
+            client, events = start_peer(self, Role.CLIENT, ports, server_ip=find_local_ip())
+            wait_for(events, Connected)
+            self.assertIn("took too long", server_events.get(timeout=EVENT_TIMEOUT_SECONDS).text)
+            is_done.set()
+            trickle.join()
+        self.assertTrue(client.is_connected)
+
+    def trickle(self, stranger, stranger_sends, is_done):
+        if stranger_sends:
+            stranger.sendall(MAX_FRAME_BYTES.to_bytes(FRAME_LENGTH_BYTES, "big"))
+        while stranger_sends and not is_done.wait(0.2):
+            try:
+                stranger.sendall(b"\0")
+            except OSError:
+                return
+
+    def test_a_silent_one_is_dropped(self):
+        self.check_a_real_client_gets_in(stranger_sends=False)
+
+    def test_one_that_trickles_bytes_is_dropped(self):
+        self.check_a_real_client_gets_in(stranger_sends=True)
+
+
+class LostConnectionTest(unittest.TestCase):
+    def test_a_connection_that_goes_silent_is_reported(self):
+        with mock.patch("secure_p2p.peer.SILENCE_LIMIT_SECONDS", 1.0):
+            hostile = HostileClientTest()
+            hostile.setUp()
+            self.addCleanup(hostile.doCleanups)
+            hostile.complete_handshake()
+            seen = events_until(hostile.events, Closed)
+        self.assertIn(Connected(), seen)
+        self.assertIn("nothing arrived for 1 seconds", seen[-2].text)
+
+    def test_a_connection_that_drops_without_a_goodbye_is_reported(self):
+        ports = find_free_ports()
+        _, server_events = start_peer(self, Role.SERVER, ports)
+        client, _ = start_peer(self, Role.CLIENT, ports)
+        wait_for(server_events, Connected)
+        client.close()
+        self.assertIn(
+            StatusChanged("[!] Disconnected. Error: the connection was lost"), events_until(server_events, Closed)
+        )
+
+    def test_heartbeats_keep_a_quiet_chat_open(self):
+        with (
+            mock.patch("secure_p2p.peer.HEARTBEAT_INTERVAL_SECONDS", 0.1),
+            mock.patch("secure_p2p.peer.SILENCE_LIMIT_SECONDS", 1.0),
+        ):
+            ports = find_free_ports()
+            server, server_events = start_peer(self, Role.SERVER, ports)
+            client, client_events = start_peer(self, Role.CLIENT, ports)
+            wait_for(server_events, Connected)
+            wait_for(client_events, Connected)
+            time.sleep(2.5)
+            self.assertTrue(server.is_connected and client.is_connected)
+            self.assertTrue(server_events.empty() and client_events.empty())
+            client.send_text("still here")
+            self.assertEqual(wait_for(server_events, TextReceived).body, "still here")
 
 
 class AddressTest(unittest.TestCase):

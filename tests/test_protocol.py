@@ -6,6 +6,7 @@ from secure_p2p.protocol import (
     AttachmentAssembler,
     Chunk,
     Disconnect,
+    Heartbeat,
     MalformedMessageError,
     SessionSetup,
     Text,
@@ -34,9 +35,10 @@ class WireLayoutTest(unittest.TestCase):
         expected = b"\x01" + b"\x01" + b"\x00\x11" + b"voice_message.wav" + (99).to_bytes(8, "big")
         self.assertEqual(encode_message(TransferStart("voice_message.wav", 99, is_voice=True)), expected)
 
-    def test_chunk_and_disconnect(self):
+    def test_chunk_disconnect_and_heartbeat(self):
         self.assertEqual(encode_message(Chunk(b"abc")), b"\x02abc")
         self.assertEqual(encode_message(Disconnect()), b"\x03")
+        self.assertEqual(encode_message(Heartbeat()), b"\x04")
 
     def test_frame_prefixes_a_four_byte_length(self):
         self.assertEqual(frame_payload(b"abcde"), b"\x00\x00\x00\x05abcde")
@@ -51,6 +53,7 @@ class DecodeTest(unittest.TestCase):
             TransferStart("voice_message.wav", 12, is_voice=True),
             Chunk(b"\x00\xff" * 10),
             Disconnect(),
+            Heartbeat(),
         ]
         for message in messages:
             with self.subTest(message=message):

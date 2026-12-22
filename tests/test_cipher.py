@@ -8,7 +8,7 @@ SALT = bytes(range(SALT_BYTES))
 SESSION_ID = bytes(range(SESSION_ID_BYTES))
 SECRET = b"secret message"
 CONTEXT = b"client 0"
-IV_BYTES = {KeyLength.TRIPLE_DES_56: 8, KeyLength.AES_128: 16}
+IV_BYTES = {KeyLength.TRIPLE_DES_56: 8, KeyLength.AES_128: 16, KeyLength.AES_256: 16}
 
 
 def make_cipher(key_length, salt=SALT, session_id=SESSION_ID):
